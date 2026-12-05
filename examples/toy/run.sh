@@ -37,6 +37,9 @@ class CalcTest(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 EOF
+# The tests write byte code; without this line the script node's `run python3 -m unittest -q` would change files outside its
+# write scope and fail.
+printf '__pycache__/\n' > .gitignore
 git add -A
 git commit -q -m "toy calculator"
 echo "toy folder: $WORK"

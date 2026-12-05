@@ -10,7 +10,9 @@ No run (`status --json`):
 
 One run (`status <run> --json`):
 
-    {"name", "state", "verdict", "started", "ended", "folder", "plan", "repo", "branch", "runner", "page",
+    {"name", "state", "verdict", "started", "ended", "folder", "plan", "repo", "branch", "isolated", "workspace",
+     "result_branch", "result_commit", "landed", "slot", "runner", "page",
+     "waited_seconds",
      "waiting_for", "reviews", "cost", "nodes": [{"id", "kind", "role", "label", "state", "depends_on", "workers"}],
      "requests": [{"id", "node", "for", "question", "asked_at"}]}
 
@@ -21,6 +23,8 @@ that has no result and no engine: it was stopped (SIGTERM, Ctrl-C) or killed, an
 the run has none. `started` and `ended` are UTC times as `2026-11-20T10:00:00Z`, or null. `state` of a node is one of: waiting,
 running, integrating, accepted, failed, waiting for human, waiting for coordinator. `cost` is the object the engine keeps in
 state.json: `usd` (null when no worker's cost is known), `partial`, `workers`, `workers_with_cost`, `limit_usd`, and more.
+`waited_seconds` is the time of the run (over all its segments, as the engine last saved it) in which every unfinished node
+waited for the answer to a request: the run's time limit does not count it; null for a run of an engine that did not measure it.
 `reviews` lists the verdicts of the review rounds so far. Exit status: 0; 2 when the run does not exist.
 """
 import argparse
@@ -49,8 +53,20 @@ def engine_alive(folder: str) -> bool:
     return isinstance(held, dict) and resume.process_alive(held.get('pid'), held.get('process_started'))
 
 
+def mtime_of(path: str) -> float | None:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None   # removed while it was looked at
+
+
 def run_state(folder: str) -> dict:
-    """The facts of a run folder that both forms of the answer need."""
+    """The facts of a run folder that both forms of the answer need. A folder that is not there (a run that is about to start and has not
+    made it, or one removed by hand) is `stopped`, with no verdict, nothing saved and no open requests, and `missing: True`."""
+    if not os.path.isdir(folder):
+        return {'state': 'stopped', 'verdict': None, 'started': None, 'ended': None, 'result': None, 'saved': None, 'open': [],
+                'waiting_for': None, 'missing': True}
+    alive = engine_alive(folder)   # asked first: an engine that is gone has written all it will write, so what is read after is final
     result = resume.read_json(os.path.join(folder, 'result.json'))
     result = result if isinstance(result, dict) else None
     state = resume.read_state(folder)
@@ -61,11 +77,11 @@ def run_state(folder: str) -> dict:
     ended = _text(os.path.join(folder, 'finished_at'))
     if result:
         word = VERDICT_STATE.get(str(verdict), 'not verified')
-    elif engine_alive(folder):
+    elif alive:
         word = 'running'
     elif ended:
         word = 'not verified'
-    elif not os.path.exists(os.path.join(folder, resume.LOCK_FILE)) and time.time() - os.stat(folder).st_mtime < RECENT_SECONDS:
+    elif not os.path.exists(os.path.join(folder, resume.LOCK_FILE)) and time.time() - (mtime_of(folder) or 0) < RECENT_SECONDS:
         word = 'running'
     else:
         word = 'stopped'
@@ -98,6 +114,15 @@ def list_json(runs: str, root: str | None) -> dict:
     return {'project': root, 'page': viewfile.address(root), 'runs_folder': runs, 'runs': rows}
 
 
+def waited_seconds(segments) -> float | None:
+    """The seconds in which nothing worked and a request waited for its answer, over the segments (null when a segment did not
+    record it: an engine that did not measure it)."""
+    values = [item.get('waited_seconds') for item in segments or [] if isinstance(item, dict)]
+    if not values or not all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+        return None
+    return round(sum(values), 1)
+
+
 def run_json(runs: str, name: str, root: str | None) -> dict | None:
     folder = os.path.join(runs, name)
     if not os.path.isdir(folder):
@@ -122,13 +147,21 @@ def run_json(runs: str, name: str, root: str | None) -> dict | None:
         nodes.append({'id': node['id'], 'kind': node.get('kind') or node.get('role'), 'role': node.get('role') or None,
                       'label': node.get('label'), 'state': word, 'depends_on': node.get('deps', []),
                       'workers': len(base.get('workers') or [])})
-    cost = saved.get('cost') or result.get('cost') or costs.run_cost(saved.get('records') or [], {})
+    cost = dict(saved.get('cost') or result.get('cost') or costs.run_cost(saved.get('records') or [], {}))
+    if 'why_unknown' not in cost:   # a state.json of an engine that did not say why
+        cost['why_unknown'] = costs.why_unknown(cost.get('models_without_price') or [], cost.get('workers_without_tokens') or 0,
+                                                1 if cost.get('partial') else None)
     return {'name': name, 'state': facts['state'], 'verdict': facts['verdict'], 'started': facts['started'],
             'ended': facts['ended'], 'folder': folder, 'plan': os.path.join(folder, 'plan.md'), 'repo': saved.get('repo'),
-            'branch': saved.get('branch'), 'runner': _text(os.path.join(folder, 'runner')) or saved.get('runner'),
-            'page': viewfile.address(root), 'waiting_for': facts['waiting_for'],
+            'branch': saved.get('branch'), 'isolated': bool(saved.get('isolated')), 'workspace': saved.get('workspace'),
+            'result_branch': saved.get('result_branch'), 'result_commit': saved.get('result_commit'),
+            'landed': bool(saved.get('landed')), 'slot': saved.get('slot'),
+            'runner': _text(os.path.join(folder, 'runner')) or saved.get('runner'),
+            'page': viewfile.address(root), 'waited_seconds': waited_seconds(saved.get('segments')),
+            'waiting_for': facts['waiting_for'],
             'reviews': list(saved.get('verdicts') or result.get('review_verdicts') or []), 'cost': cost, 'nodes': nodes,
-            'requests': [request_json(item) for item in facts['open']]}
+            'requests': [request_json(item) for item in facts['open']],
+            **({'leftover_worktrees': saved['leftover_worktrees']} if saved.get('leftover_worktrees') else {})}
 
 
 def show_list(data: dict) -> None:
@@ -146,14 +179,21 @@ def show_list(data: dict) -> None:
 def show_run(data: dict) -> None:
     print(f"run {data['name']}: {data['state']}" + (f" (verdict {data['verdict']})" if data['verdict'] else ''))
     print(f"started {data['started'] or '-'}, ended {data['ended'] or '-'}; runner {data['runner'] or '-'}; folder {data['folder']}")
+    if data['waited_seconds']:
+        print(f"waiting for answers: {data['waited_seconds']:g} s (the run's time limit does not count it)")
     if data['page']:
         print(f"page: {data['page']}?run={data['name']}")
     for node in data['nodes']:
         who = node['role'] or '-'
         print(f"  {node['id']:<18} {node['state']:<22} {node['kind'] or '-':<11} {who}")
-    cost = data['cost'] or {}
-    usd = cost.get('usd')
-    print('cost so far: ' + ('unknown' if usd is None else f"${usd:.4f}" + (' (partial)' if cost.get('partial') else '')))
+    if data['isolated'] and data['result_commit']:
+        print(f"result: commit {data['result_commit'][:10]} on branch {data['result_branch']}; "
+              + ('landed into the project folder' if data['landed']
+                 else f"put it into the project folder with: pangoloop land {data['name']}"))
+    for item in data.get('leftover_worktrees') or []:
+        print(f"leftover worktree: {item['path']} (branch {item['branch']} still checked out): {item['error']}; "
+              f"`pangoloop cleanup {data['name']} --workspace` removes it")
+    print('cost so far: ' + costs.cost_text(data['cost'], (data['cost'] or {}).get('workers')))
     if data['reviews']:
         print('reviews: ' + ', '.join(data['reviews']))
     for item in data['requests']:

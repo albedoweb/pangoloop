@@ -29,12 +29,18 @@ paragraphs. The fields:
 | `role` | who the worker is: a name of a role file (`pangoloop roles`); only for `build`, `review`, `baseline`. A role on `script`, `acceptance` or `human` is an error |
 | `category` | optional: picks the model route (`review`, `ui`, or a category of the project's own in `[routes]`); default: the role's category, else the coder's route |
 | `depends_on` | `none`, or node ids separated by commas; the node starts when all of them are accepted; ready nodes run side by side |
-| `write_scope` | the files the node may change, or `nothing`. Text for the worker; **the engine does not check it** |
+| `write_scope` | the files the node may change: a list of paths or patterns separated by commas (`src/parser.py, tests/`; a folder means everything under it; `*`, `?`, `**`), or `nothing`. A path inside one of the project's `[paths] trees_exclude` is refused before the run starts: no tree holds it. With node worktrees **the engine checks it after every worker** (a file outside it is sent back once, then the node fails); a sentence is not checked and `preflight` warns |
 | `TASK` | what to do, in the order to do it, naming the first command to run |
 | `DELIVERABLE` | what the node leaves behind and what its handoff says |
 | `SCOPE` | what is in and out of the node's reach |
 | `VERIFY` | the exact commands, in backticks, the node may check itself with |
 | `STOP WHEN` | when to stop, including the way out: ask when a rule cannot be met as written |
+| `freeze` | `yes` on a build node: the files it adds or changes are frozen once it is accepted; no later worker may change them (`pangoloop requests answer ... --unfreeze <path>` lifts it) |
+| `fix_rounds` | `0` to `20`, review and acceptance nodes only: the repair rounds of this node instead of `max_fix_rounds`; `0` fails at the first failure with no repair worker |
+| `fix_category` | review and acceptance nodes only: the category (`default`, `deep`, `review` or `ui`) whose route the node's repair worker uses |
+| `replay` | build nodes only, with node worktrees: a commit id or a ref name; the node applies that commit's change to the work as it stands, with no worker unless the change conflicts (the merge templates of `pangoloop task` use it; a merge commit is refused) |
+| `answer_check` | review nodes only: `test-map <folder>`; the engine checks the reader's answer (a `TEST:` line for each file of the folder, criterion numbers the task has) and asks again when it fails; the shipped `code-seal.md` sets it on the node that reads the hidden tests. Or `card-table`: the review of a task card; the contract asks for `CARD:` lines before the verdict and a `VERDICT: PASS` with none is refused once (the shipped `code.md` and `merge-conflict.md` set it on their review) |
+| `exclusive` | script and acceptance nodes only: one or more names; while the node's commands run, no other run of the project holds the same name |
 | `may_be_empty` | `yes` lets a build node finish with no change; default `no` (a build node that changed nothing fails, reason `no change`) |
 | `STEPS` | for `kind: script` only, in place of `TASK`: the steps (below) |
 
@@ -133,10 +139,10 @@ what each step would do and changes nothing. A `run` step is an ordinary shell c
 
 ## What stops a run before it starts (exit status 2, nothing is run)
 
-A missing node field; `## Nodes` absent; a `depends_on` naming an unknown node; an unknown `kind` or
+A missing node field; `## Nodes` absent; a `depends_on` naming an unknown node; a node id used twice; a dependency cycle; an unknown `kind` or
 `may_be_empty` value; a role on a kind that has none, a role file that does not exist or does not allow the kind; a fault in a
 `STEPS` line (an empty step, an unknown word, an unbalanced backtick, a semicolon outside backticks in a step that has backticks);
 a route the plan needs that is still a placeholder in `pangoloop.toml` (`default-model`, `review-model`, `ui-model`); a run name
-already used. Two nodes with one id, and a dependency cycle, are **not** detected (such nodes would misbehave or never start): keep ids unique and the order a plain forward list. The
+already used. Two nodes with one id and a dependency cycle are refused too, each with one sentence that names the nodes (for a cycle, in order: `nodes a -> b -> a depend on each other in a cycle`), before any run folder exists. Keep the order a plain forward list. The
 message is on standard error and names the node. `pangoloop preflight <plan> --strict` also turns into errors: a line over 1,200
 characters and a placeholder left unfilled.

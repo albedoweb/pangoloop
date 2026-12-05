@@ -1,4 +1,4 @@
-"""Step 2, part C: four oddities of the first step fixed. One default runs folder for engine, viewer and requests; the
+"""Four small oddities fixed. One default runs folder for engine, viewer and requests; the
 viewer reads the plan format from the engine's module; `pangoloop run` has meaningful exit codes; Ctrl-C stops a run as
 cleanly as SIGTERM."""
 import os
@@ -82,6 +82,38 @@ class SharedPlanModule(unittest.TestCase):
         self.assertEqual(plan.parse_nodes('no nodes here', strict=False), [])
         with self.assertRaises(SystemExit):
             plan.parse_nodes('no nodes here')
+
+    def test_strict_parsing_refuses_a_cycle_a_repeated_id_and_an_unknown_dependency(self):
+        from pangoloop import plan
+        home = support.temp_dir(self)
+        cases = {
+            'cycle': ([helpers.node_text('a', deps='c'), helpers.node_text('b', deps='a'), helpers.node_text('c', deps='b')],
+                      'nodes a -> c -> b -> a depend on each other in a cycle'),
+            'self': ([helpers.node_text('a', deps='a')], 'nodes a -> a depend on each other in a cycle'),
+            'twice': ([helpers.node_text('a'), helpers.node_text('a')], 'node a is defined twice'),
+            'unknown': ([helpers.node_text('a', deps='zz')], "node a depends on unknown nodes ['zz']"),
+        }
+        for name, (nodes, sentence) in cases.items():
+            body = open(helpers.write_plan(home, *nodes)).read()
+            with self.assertRaises(SystemExit, msg=name) as stop:
+                plan.parse_nodes(body)
+            self.assertIn(sentence, stop.exception.code, name)
+            plan.parse_nodes(body, strict=False)   # a finished run's plan is still readable
+        diamond = open(helpers.write_plan(home, helpers.node_text('a'), helpers.node_text('b', deps='a'),
+                                          helpers.node_text('c', deps='a'), helpers.node_text('d', deps='b, c'))).read()
+        self.assertEqual(len(plan.parse_nodes(diamond)), 4)
+
+    def test_a_run_of_such_a_plan_stops_with_exit_2_before_any_run_folder(self):
+        home = support.temp_dir(self)
+        repo = helpers.make_repo(home)
+        for name, nodes, sentence in (
+                ('cyc', [helpers.node_text('a', deps='b'), helpers.node_text('b', deps='a')], 'a -> b -> a'),
+                ('dup', [helpers.node_text('a'), helpers.node_text('a')], 'defined twice')):
+            plan_path = helpers.write_plan(home, *nodes, name=f'{name}.md')
+            done = helpers.drive([plan_path, repo, name], cwd=home)
+            self.assertEqual(done.returncode, 2, done.stdout)
+            self.assertIn(sentence, done.stderr)
+            self.assertFalse(os.path.exists(f'{home}/.pangoloop'))
 
     def test_viewer_judges_fix_rounds_by_the_engines_default_when_a_run_has_no_result(self):
         """Two fix rounds are all the engine allows: with three review answers asking for changes and two fix workers

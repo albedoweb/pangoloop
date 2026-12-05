@@ -27,10 +27,10 @@ def load_engine(**env):
 class Command(unittest.TestCase):
     def test_command_line_is_the_scripts(self):
         command = HermesRunner(profile='lab').command(session='sg-run-1a-01-a', model='cheap-model', provider='cheap-provider',
-                                         prompt_file='/p/prompt.txt', toolsets='file,terminal,omh-lsp', max_turns='200')
+                                         prompt_file='/p/prompt.txt', toolsets='file,terminal,extra-tools', max_turns='200')
         self.assertEqual(command, ['hermes', '-p', 'lab', 'chat', '--query-file', '/p/prompt.txt', '--oneshot',
                                    '--format', 'stream-json', '-m', 'cheap-model', '--provider', 'cheap-provider',
-                                   '-t', 'file,terminal,omh-lsp', '--max-turns', '200', '-c', 'sg-run-1a-01-a',
+                                   '-t', 'file,terminal,extra-tools', '--max-turns', '200', '-c', 'sg-run-1a-01-a',
                                    '--create-if-missing'])
 
     def test_registry(self):
@@ -103,7 +103,7 @@ class InTheEngine(unittest.TestCase):
         self.assertEqual(command[:3], ['hermes', 'chat', '--query-file'])
         self.assertEqual((command[command.index('-m') + 1], command[command.index('--provider') + 1],
                           command[command.index('-t') + 1], command[command.index('--max-turns') + 1]),
-                         ('ui-model-stub', 'stub-provider', 'file,terminal,omh-lsp,vision', '200'))
+                         ('ui-model-stub', 'stub-provider', 'file,terminal,vision', '200'))
         self.assertTrue(command[command.index('-c') + 1].startswith('sg-r1-'))
         self.assertEqual(run.records[0]['reported_model'], 'reported')
         self.assertEqual(run.records[0]['exit'], 0)

@@ -1,6 +1,6 @@
 """The children a run starts, recorded while they run, and stopped when the engine that started them is gone.
 
-Added November 20, 2026 (TODO section 12, "Orphans after a kill"). `kill -9` of the engine leaves its workers, script steps,
+Added November 20, 2026. `kill -9` of the engine leaves its workers, script steps,
 acceptance commands and integration checks running. The engine therefore
 
   - starts every child in a process group of its own (a session of its own: the child is the leader, so its process group id

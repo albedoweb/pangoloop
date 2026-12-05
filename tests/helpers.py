@@ -1,4 +1,4 @@
-"""More helpers of the tests (step 2): a repository, plan nodes and plan files, and a run of the engine with a stub."""
+"""More helpers of the tests: a repository, plan nodes and plan files, and a run of the engine with a stub."""
 import json
 import os
 import subprocess
@@ -30,8 +30,10 @@ def make_repo(root: str, name: str = 'repo', files: dict | None = None) -> str:
 
 
 def node_text(node_id: str, role: str = 'build', deps: str = 'none', category: str = 'deep', **fields) -> str:
-    """One plan node. Keyword fields override the defaults (`STOP_WHEN` is the field `STOP WHEN`); None leaves a field out."""
-    values = {'label': node_id, 'category': category, 'role': role, 'depends_on': deps, 'write_scope': 'x',
+    """One plan node. Keyword fields override the defaults (`STOP_WHEN` is the field `STOP WHEN`); None leaves a field out. The
+    default write_scope is `**`, the whole tree: since December 3, 2026 the engine enforces a readable scope, and a test whose
+    stub writes files says what it may write (the placeholder `x` it had before is a scope that stub would break)."""
+    values = {'label': node_id, 'category': category, 'role': role, 'depends_on': deps, 'write_scope': '**',
               'TASK': 'do ' + node_id, 'DELIVERABLE': 'd', 'SCOPE': 's', 'VERIFY': 'v', 'STOP WHEN': 'w'}
     values.update({('STOP WHEN' if key == 'STOP_WHEN' else key): value for key, value in fields.items()})
     return f'### {node_id}\n' + ''.join(f'- {key}: {value}\n' for key, value in values.items() if value is not None)

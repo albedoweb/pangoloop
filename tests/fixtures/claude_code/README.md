@@ -1,6 +1,6 @@
 # Recorded Claude Code streams
 
-Written on November 18, 2026 by Claude, step 3 of the package. Six real headless calls, made once, with
+Written on November 18, 2026 by Claude. Six real headless calls, made once, with
 `claude` 2.1.327 (Claude Code) on a model alias (it reported a model id; both are replaced here by `model-h` and `small-model-5-5`, the recorded format is unchanged), in a temporary folder
 outside every project, holding a tiny repository (`notes.txt` with two lines, `app.py`) with no remote. Each call was
 built by the runner's own `command()` (`command.json` is that command with the binary and the prompt text left out;
@@ -20,7 +20,7 @@ built by the runner's own `command()` (`command.json` is that command with the b
 
 Nothing else was edited; the streams are otherwise as printed. Replaced, by a script:
 
-- the folder of the toy repository (`/private/tmp/pgl-e.XXXX` and `/tmp/pgl-e.XXXX`) by `/tmp/toy-repo` (26 places);
+- the folder of the toy repository (`/private/tmp/tmp.XXXX` and `/tmp/tmp.XXXX`) by `/tmp/toy-repo` (26 places);
 - the lists in `system/init` that describe the person's own Claude Code installation (`mcp_servers`, `plugins`, `skills`,
   `slash_commands`, `terminal_slash_commands`, `agents`) by empty lists: they named the person's plugins and connectors;
 - `memory_paths` (it held the home folder) by `/Users/USER/.claude/projects/-tmp-toy-repo/memory/`;

@@ -27,7 +27,7 @@ A node is `### <id>` (one word) followed by lines `- name: value`; a value is ON
   nodes below are written the old way, with only `role: build` (and the like): that word is read as the kind, with a built-in
   role that adds nothing, so a plan like this runs as it always did.
 - depends_on: `none`, or node ids separated by commas. A node starts when all of them are accepted; ready nodes run side by side.
-- write_scope: the files the node may change, or `nothing`. It is text for the agent; the engine does not check it.
+- write_scope: the files the node may change, as a list of paths or patterns separated by commas, or `nothing`. With node worktrees the engine checks every worker's change against it.
 - TASK, DELIVERABLE, SCOPE, VERIFY, STOP WHEN: the contract of a model node, passed to it word for word. VERIFY is the exact
   commands, in backticks, it checks itself with; STOP WHEN names when to stop, including when to ask.
 - may_be_empty: `yes` lets a build node finish with no change (by default a build node that changed nothing fails).

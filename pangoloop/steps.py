@@ -1,4 +1,4 @@
-"""The steps of a node with `role: script`, and the two that touch files: `delete` and `move` (step 4).
+"""The steps of a node with `role: script`, and the two that touch files: `delete` and `move`.
 
 A script node is done by the engine itself, with no model. Its `STEPS:` field is a
 list of steps separated by ` ; ` (parsed in pangoloop/plan.py); the engine performs them in order in the node's copy of
@@ -170,7 +170,7 @@ def delete_step(copy: str, patterns: list[str], optional: bool = False) -> dict:
     return {'deleted': counts, 'skipped': skipped}
 
 
-# ---- move (step 4) --------------------------------------------------------------------------------------------------
+# ---- move --------------------------------------------------------------------------------------------------
 
 def _parents(rel: str) -> list[str]:
     """The proper ancestors of a relative path, from the top: 'a/b/c' -> ['a', 'a/b']."""

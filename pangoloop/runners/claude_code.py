@@ -1,6 +1,6 @@
 """The Claude Code runner: builds the headless `claude -p` command and reads its stream-json events.
 
-Written in step 3 (November 18, 2026) against Claude Code 2.1.327 (`claude --version`), from `claude --help`, the
+Written on November 18, 2026 against Claude Code 2.1.327 (`claude --version`), from `claude --help`, the
 documentation (https://code.claude.com/docs/en/headless, /cli-reference, /permissions) and calls recorded under
 tests/fixtures/claude_code/.
 
@@ -16,15 +16,15 @@ import datetime
 import json
 import os
 import re
+import shutil
 import uuid
 
 from pangoloop.runners import Runner, RunResult, arg_summary, short
 
-# Tool sets of the plan's categories (strings made for Hermes, e.g. `file,terminal,omh-lsp,vision`) -> Claude Code tools.
-# `vision` needs no tool: the Read tool shows images to the model. `omh-lsp` (the language-server tools of the oh-my-hermes plugin) has no
+# Tool sets of the plan's categories (strings made for Hermes, e.g. `file,terminal,vision`) -> Claude Code tools.
+# `vision` needs no tool: the Read tool shows images to the model. A tool set of a project's own (`[runner.hermes] toolsets`) has no
 # equivalent here. Names not listed are reported by `unmapped_toolsets` and add nothing.
-TOOL_MAP = {'file': ('Read', 'Edit', 'Write', 'Glob', 'Grep'), 'terminal': ('Bash',), 'vision': (), 'omh-lsp': ()}
-NO_EQUIVALENT = ('omh-lsp',)
+TOOL_MAP = {'file': ('Read', 'Edit', 'Write', 'Glob', 'Grep'), 'terminal': ('Bash',), 'vision': ()}
 
 # Commands no node runs unasked, as patterns of Claude Code's permission rules (`Bash(<pattern>)`, `*` any text). A deny
 # rule is checked against every part of a compound command (split at && || ; | & and newlines). Patterns stop the form
@@ -74,15 +74,15 @@ def tools_for(toolsets: str) -> list[str]:
 
 
 def unmapped_toolsets(toolsets: str) -> list[str]:
-    """The names of a tool-set string this runner has no tool for (known absent ones included)."""
-    return [part.strip() for part in (toolsets or '').split(',')
-            if part.strip() and (part.strip() not in TOOL_MAP or part.strip() in NO_EQUIVALENT)]
+    """The names of a tool-set string this runner has no tool for."""
+    return [part.strip() for part in (toolsets or '').split(',') if part.strip() and part.strip() not in TOOL_MAP]
 
 
 @dataclasses.dataclass
 class ClaudeCodeRunner(Runner):
     name = 'claude-code'
     stdin_closed = True   # `claude -p` reads standard input too: never the engine's
+    confines = True       # every tool of the session is a child of the process the engine starts: one profile around it holds for all
     refusal_wait_seconds = 30
     refusal_max_waits = 20
     binary: str = 'claude'
@@ -110,6 +110,13 @@ class ClaudeCodeRunner(Runner):
             default_deny=bool(s.get('default_deny', self.default_deny)),
             persist_sessions=bool(s.get('persist_sessions', self.persist_sessions)),
             strict_mcp=bool(s.get('strict_mcp', self.strict_mcp)))
+
+    def check_setup(self) -> list[tuple[str, str, str]]:
+        found = shutil.which(self.binary)
+        if found:
+            return [('runner command', 'ok', found)]
+        return [('runner command', 'FAIL', f'the command {self.binary!r} is not on PATH; install Claude Code, or name its path in '
+                                           '[runner.claude_code] binary')]
 
     def denied(self) -> list[str]:
         return (list(DEFAULT_DENY) if self.default_deny else []) + list(self.deny)
@@ -144,6 +151,25 @@ class ClaudeCodeRunner(Runner):
 
     def env(self, session, model, provider) -> dict:
         return {}
+
+    def isolate(self, command, env, cwd, policy):
+        """The session under `sandbox-exec` with the policy's profile (December 5, 2026): every tool of the session (the shell, the Read, Edit
+        and Write tools, anything the shell starts) is a child of this process, so one profile around it holds for all of them: the denied
+        folders cannot be read or written and, with `[isolation] writes = "confined"`, nothing outside the tree, the scratch and temp
+        folders, `allow_write`, the git folders a commit needs and this runner's own state (`~/.claude`, `~/.claude.json*`) can be written.
+
+        Claude Code's own sandbox (`--settings`, pangoloop.isolation.claude_settings) is NOT added on top: probed on December 5, 2026 (claude
+        2.1.337, a stand-in API), the two together do not work: Claude Code starts its shell under `sandbox-exec` itself, a sandbox cannot be
+        entered from inside another one (`sandbox_apply: Operation not permitted`), and every shell command of the session then fails with
+        exit status 71. The wrap alone also covers the Read tool, which the runner's own sandbox does not. Without `sandbox-exec` (Linux)
+        the command is left as it is and the canary decides."""
+        from pangoloop import isolation
+        if not isolation.sandbox_available():
+            return command, env
+        home = os.path.realpath(os.path.expanduser('~'))
+        policy = dataclasses.replace(policy, runner_writes=[*policy.runner_writes, os.path.join(home, '.claude')],
+                                     regex_writes=[*policy.regex_writes, '^' + isolation.regex_escape(os.path.join(home, '.claude.json')) + r'(\..*)?$'])
+        return isolation.wrap(command, env, policy)
 
     # ---- reading the stream (written from the recorded fixtures in tests/fixtures/claude_code/)
     def read_events(self, events_path: str, exit_code: int) -> RunResult:
@@ -227,7 +253,7 @@ class ClaudeCodeRunner(Runner):
         """Claude Code already retries an overloaded or rate-limited API call itself (`system/api_retry` events); only
         when it gave up, with a non-zero exit and its message naming a 429, a 529, overload or a rate limit, is the
         session started again after a wait. Resting on the documentation (the retry event and its error categories),
-        not on a recorded failure: no such failure was seen in step 3."""
+        not on a recorded failure: no such failure was seen when it was written."""
         return exit_code != 0 and bool(REFUSAL_WORDS.search(f'{answer or ""}\n{stderr_text or ""}'))
 
 

@@ -15,25 +15,35 @@ A node that is blocked stops and asks instead of guessing. Its last line is `NEE
 
 A request for the coordinator that nobody answers within 15 minutes escalates itself to the person.
 
+**A worker that refused to work or lost its way** has asked nothing that is a decision: do not answer it and do not call the user. `pangoloop requests retry <run> <id> --note "..."` closes the request as `retried` and gives the node a fresh worker with its usual prompt; the request and its text go into no prompt, and no ruling is made. It works on a request for the coordinator or for the person, in a live run, and a node may be retried twice in a run; after that answer it or pass it on. `pangoloop queue retry <ask>` does it for a queue's ask.
+
 ## The loop
 
 ```
 pangoloop requests wait <run> --json --for any        # prints one request as JSON and exits 0; exit 3: the run is over
 pangoloop requests list <run> --json                  # every request, one JSON object per line
+pangoloop requests show <run> <id> [--json]           # one request in full, with its answer and the time of it
+pangoloop requests list --all [--json]                # the open requests of every run, oldest first, with seconds waited
 pangoloop requests answer <run> <id> --text "..."     # as the coordinator (the default)
 pangoloop requests answer <run> <id> --file <file>
 pangoloop requests answer <run> <id> --text "..." --by person    # only with the user's own words
 pangoloop requests answer <run> <id> --abort          # ends the run as stopped by a person (exit 3)
 pangoloop requests escalate <run> <id> --note "..."
+pangoloop requests retry <run> <id> --note "..."       # the node tries again with a fresh worker; nothing is answered
 pangoloop requests rulings <run>                      # the rulings so far
 pangoloop requests rule <run> --text "..."            # a ruling that answers no question
+pangoloop requests answer <run> <id> --text "..." --unfreeze <path>   # also on `rule`: a file a `freeze: yes` node froze may change from now on
 ```
 
 A request object has `id` (such as `a-1`), `node`, `for`, `question`, `asked_at`, `state` (`open`, `answered`, `no answer`,
-`superseded`), `worker`, `worker_kind`, `answered_at`, `answered_by`. `requests answer` refuses (exit 1) a request that is for the
+`superseded`, `retried`), `worker`, `worker_kind`, `answered_at`, `answered_by`. `requests answer` refuses (exit 1) a request that is for the
 person unless `--by person` is given: that is a guard against mistakes, not access control, so **use `--by person` only to pass on
 what the user actually said**. The page also has a box to answer a request; the user may use it, and then the request is no longer
 open.
+
+A run that stopped with `no_answer_from_human` keeps its request open: answer it (`requests answer` works on a run that is not live), then
+`pangoloop resume <run>`; the node runs again with the answer among its rulings. `coordinator_wait_seconds = 0` means a request for the
+coordinator is never passed to the person by time.
 
 Wait in the background if your agent can, so that you can talk to the user meanwhile; run `requests wait` again after each answer.
 

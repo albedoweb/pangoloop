@@ -11,7 +11,14 @@ command. The one thing it writes (added 2026-11-17, SG_HUMAN runs): a person's a
 as human/<node>-<k>.answer.txt, through POST /api/run/<name>/human/<node>-<k> (same-origin only, only for a request
 that is open, at most 20,000 characters; the text is stored, never executed). When a request opens the server also
 raises one desktop notification whose body ends with the page's address (terminal-notifier if installed, so a click
-opens it; else macOS osascript, whose click does not). RUN_VIEW_NOTIFY=0 or SG_HUMAN_NOTIFY=0 turns it off. Everything the page shows comes from /api/run/<name>, built fresh from the files on each request:
+opens it; else macOS osascript, whose click does not). RUN_VIEW_NOTIFY=0 or SG_HUMAN_NOTIFY=0 turns it off.
+
+When the project has a queue, the page opens on the queue view (added 2026-12-05): the overview and each task's page, drawn from
+GET /api/queue (the document of `queue status --json --full`, pangoloop/queuedata.py), with today's run view inside a task's page.
+Addresses: #/, #/details, #/task/<id>, #/task/<id>/run/<run>, #/run/<run>, and /node/<node> for an open node; /?run=<name> still
+works. The page is light only: one palette of colour tokens on :root. Its
+script is the queue part of PAGE; the functions between QUEUE-PURE-BEGIN and QUEUE-PURE-END touch no page and are tested under node
+(tests/test_queue_page.py). It writes nothing of its own. Everything the run view shows comes from /api/run/<name>, built fresh from the files on each request:
 
   plan.md                      nodes: label, category, role, depends_on, TASK, VERIFY (the commands)
   started_at / finished_at     the run's clock (UTC); no finished_at = still running
@@ -45,7 +52,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from pangoloop import config, paths, rulings
-from pangoloop.plan import (ASK_LINE, DEFAULT_MAX_FIX_ROUNDS, FINDING_LINE, VERDICT, kind_of, parse_nodes, person_commands,
+from pangoloop.plan import (ASK_LINE, DEFAULT_MAX_FIX_ROUNDS, FINDING_LINE, VERDICT, kind_of, last_verdict, parse_nodes, person_commands,
                             worker_kind)
 from pangoloop.runners import LEGACY_RUNNER, get_runner
 
@@ -126,8 +133,6 @@ class Summary:
         self.texts = 0
         self.tools = collections.Counter()
         self.tool_errors = 0
-        self.shot_runs = 0
-        self.shots = 0
         self.model = None
         self.first_ts = None
         self.result = None   # the final result record: {'exit_code', 'tokens'}
@@ -145,10 +150,6 @@ class Summary:
                     self.tool_errors += 1
             elif kind == 'tool':
                 self.tools[str(record.get('tool'))] += 1
-                command = record.get('command')
-                if isinstance(command, str) and 'shot.mjs' in command:
-                    self.shot_runs += 1
-                    self.shots += max(1, command.count('shot:'))
             elif kind == 'start' and record.get('init', True):
                 self.model = record.get('model') or self.model
                 ts = record.get('ts')
@@ -252,7 +253,7 @@ def worker_runner(name, tag):
 
 def runner_of(folder):
     """The runner a run folder says it used (the file `runner`, else `runner` of result.json), else LEGACY_RUNNER (the one every
-    run before step 3 used). A name that is not a runner here also reads as that (the page then shows what it can)."""
+    run before the Claude Code runner existed used). A name that is not a runner here also reads as that (the page then shows what it can)."""
     name = (rd(os.path.join(folder, 'runner')) or '').strip() or str((rd_json(os.path.join(folder, 'result.json')) or {}).get('runner') or '')
     name = name or LEGACY_RUNNER
     if name not in RUNNERS:
@@ -381,7 +382,7 @@ def find_regrade(task, name):
 # --- the line of what the run's own acceptance counted. One small function per output pattern.
 
 def parse_vitest(text):
-    """vitest's summary: `Tests  2 failed | 1299 passed (1301)`. The last such line wins."""
+    """vitest's summary: `Tests  2 failed | 1204 passed (1206)`. The last such line wins."""
     found = re.findall(r'^\s*Tests\s+(?:(\d+) failed \| )?(?:(\d+) passed)?.*?\((\d+)\)', text or '', re.M)
     if not found:
         return None
@@ -547,7 +548,7 @@ HUMAN_NAME = re.compile(r'^(.+)-(\d+)\.json$')
 
 def human_requests(folder):
     """The requests nodes made to the person, oldest first: human/<node>-<k>.json, with the answer when its file exists.
-    state: open (no answer file yet), answered, or what the script recorded ('no answer')."""
+    state: open (no answer file yet), answered, or what the script recorded ('no answer', 'retried')."""
     hdir = os.path.join(folder, 'human')
     out = []
     try:
@@ -571,7 +572,8 @@ def human_requests(folder):
                     'answer_tail': str(info.get('answer_tail') or ''),
                     'for': 'coordinator' if info.get('for') == 'coordinator' else 'person',   # no field: for the person
                     'answered_by': info.get('answered_by'), 'escalated_at': iso_epoch(info.get('escalated_at')),
-                    'escalation_note': info.get('escalation_note'),
+                    'escalation_note': info.get('escalation_note'), 'retried_at': iso_epoch(info.get('retried_at')),
+                    'retry_note': info.get('retry_note'), 'retry_by': info.get('retry_by'),
                     'state': 'answered' if answered else ('open' if recorded in ('open', 'answered') else recorded),
                     'answer': answer if answered else None})
     out.sort(key=lambda item: (item['asked_at'] or 0, item['k']))
@@ -605,7 +607,7 @@ def list_runs():
     runs = []
     for name in listdir(RUNS):
         folder = os.path.join(RUNS, name)
-        if not os.path.isdir(folder):
+        if name.startswith('.') or not os.path.isdir(folder):   # `.slots` holds the runs' shared locks, it is no run
             continue
         try:
             folder_time = os.stat(folder).st_mtime
@@ -776,7 +778,6 @@ def build_run(name):
             'idle': (now - last_event) if (status == 'running' and last_event) else None,
             'events': summary.events if summary else 0, 'tool_calls': sum(summary.tools.values()) if summary else 0,
             'tools': dict(summary.tools) if summary else {}, 'tool_errors': summary.tool_errors if summary else 0,
-            'shot_runs': summary.shot_runs if summary else 0, 'shots': summary.shots if summary else 0,
             'tokens': tokens, 'exit': exit_code, 'has_answer': answer_size is not None,
             'cost_usd': (cost_records.get(tag) or {}).get('cost_usd'),
         })
@@ -811,8 +812,8 @@ def build_run(name):
             text = rd(os.path.join(folder, 'workers', w['tag'], 'answer.md')) or ''
             if re.search(ASK_LINE, text):
                 continue   # a reviewer that asked the person instead of giving a verdict
-            found = re.search(VERDICT, text)
-            verdicts.append({'tag': w['tag'], 'verdict': found.group(1) if found else 'unreadable',
+            found = last_verdict(text)
+            verdicts.append({'tag': w['tag'], 'verdict': found or 'unreadable',
                              'findings': len(re.findall(FINDING_LINE, text)) if found else None})
         return verdicts
 
@@ -925,7 +926,8 @@ def build_run(name):
                 state, text = ('waiting for human' if 'person' in open_here else 'waiting for coordinator'), ''
             elif role != 'human' and mine and mine[-1]['status'] == 'ok' and mine[-1]['has_answer'] and \
                     re.search(ASK_LINE, rd(os.path.join(folder, 'workers', mine[-1]['tag'], 'answer.md')) or ''):
-                state, text = 'running', 'asked the person; continuing'   # answered, the next worker not started yet
+                state, text = 'running', ('retried by the coordinator; continuing' if mine_requests and mine_requests[-1]['state'] == 'retried'
+                                          else 'asked the person; continuing')   # answered or retried, the next worker not started yet
         reason = (state_nodes.get(nid) or {}).get('reason')   # why the engine failed the node (e.g. no change)
         if reason and (state_nodes.get(nid) or {}).get('status') == 'failed':
             state, text = 'failed', reason
@@ -1055,6 +1057,27 @@ def build_worker(name, tag):
 
 # ---------------------------------------------------------------- server
 
+def queue_document():
+    """GET /api/queue: the queue's data as `pangoloop queue status --json --full` prints it (pangoloop/queuedata.py), or {"queue": null}
+    when the project has no queue folder or no task was ever submitted. A fault of the configuration is an error answer, not a stop."""
+    from pangoloop import queue as queue_module
+    try:
+        return queue_module.document(RUNS)
+    except SystemExit as error:   # config.load ends the process on a bad file; the page server must not
+        return {'error': str(error)}
+
+
+def has_queue():
+    """Whether GET /api/queue would answer a document rather than {"queue": null}, found without building it: the same two checks
+    as `queue.document`. The page uses it only to choose its first layout; from then on the document decides."""
+    from pangoloop import queue as queue_module, taskstages
+    try:
+        taskstages.project_root()
+        return bool(queue_module.task_ids())
+    except Exception:   # noqa: BLE001 (no project, or a folder that cannot be read: the page of one run, as before)
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'run_view'
 
@@ -1129,11 +1152,18 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.unquote(url.path)
         query = urllib.parse.parse_qs(url.query)
         if path == '/':
-            run = (query.get('run') or [None])[0] or self.server.default or default_run() or ''
-            page = PAGE.replace('__RUN__', json.dumps(run).replace('<', '\\u003c'))
+            named = (query.get('run') or [None])[0] or self.server.default
+            queued = has_queue()
+            # with a queue the page opens on its overview unless a run was named (an old address `/?run=<name>`, or `view <run>`)
+            run = named or ('' if queued else default_run()) or ''
+            start = {'named': bool(named), 'queue': queued}
+            page = PAGE.replace('__RUN__', json.dumps(run).replace('<', '\\u003c')).replace('__START__', json.dumps(start))
             return self.send(200, page, 'text/html; charset=utf-8')
         if path == '/api/runs':
             return self.json({'runs': list_runs(), 'now': time.time()})
+        if path == '/api/queue':
+            data = queue_document()
+            return self.json(data, 500 if 'error' in data else 200)
         parts = path.strip('/').split('/')
         if parts[:2] == ['api', 'run'] and len(parts) == 3:
             data = build_run(parts[2])
@@ -1162,7 +1192,7 @@ def save_answer(name, stem, text):
     if not isinstance(info, dict):
         return 404, 'no such request'
     if run_is_over(folder) or info.get('state') != 'open':
-        return 409, 'this request is not open (answered, expired, or the run is over)'
+        return 409, 'this request is not open (answered, retried, expired, or the run is over)'
     if not isinstance(text, str) or not text.strip():
         return 400, 'the answer is empty'
     if len(text) > ANSWER_LIMIT:
@@ -1295,18 +1325,18 @@ def main(argv=None):
     port = server.server_address[1]
     server.default = run
     globals()['PORT'] = port
-    if root:
-        viewfile.write(root, port)
-    if NOTIFY:
-        threading.Thread(target=notifier_loop, daemon=True).start()
-    print(viewfile.url_for(port), flush=True)
-    print(f'(run: {run or "newest started"}; reads the run folders in {RUNS}, writes only answers to open requests; '
-          'listens on 127.0.0.1 only and has no login: do not expose it)', flush=True)
 
     def stop(*_):
         raise KeyboardInterrupt   # SIGTERM ends like Ctrl-C, so that view.json is removed
-    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGTERM, stop)   # before the record is written: a signal at any later moment finds the handler and the `finally`
     try:
+        if root:
+            viewfile.write(root, port)
+        if NOTIFY:
+            threading.Thread(target=notifier_loop, daemon=True).start()
+        print(viewfile.url_for(port), flush=True)
+        print(f'(run: {run or "newest started"}; reads the run folders in {RUNS}, writes only answers to open requests; '
+              'listens on 127.0.0.1 only and has no login: do not expose it)', flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
@@ -1317,78 +1347,88 @@ def main(argv=None):
 
 
 PAGE = r'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
 <title>Run view</title>
 <style>
-:root{--bg:#12151b;--panel:#1a1e27;--panel2:#212633;--line:#303747;--text:#e4e8f0;--dim:#9aa4b8;--faint:#6d778c;
---run:#6cb0ff;--ok:#5fd39a;--bad:#ff7b7b;--rep:#f2b45a;--wait:#8b94a8;--int:#52d1d1;
---mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+/* One light, minimal palette: every colour below is a token of it. */
+:root{color-scheme:light;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
+--bg:#f6f5f1;--bg2:#efeee8;--panel:#ffffff;--panel2:#f1f0ea;--line:#e2e0d8;--row-line:#ecebe5;--text:#1d1d1b;--text2:#35352f;--dim:#55544e;--faint:#6e6c65;
+--run:#2456c0;--ok:#2b7a45;--bad:#c03a2b;--rep:#9a5b00;--wait:#66655f;--int:#0b7575;--link:#2456c0;
+--on-c:#ffffff;--focus:#2456c0;--sel-bg:#e8edf9;--sel-line:#9fb3e3;--sel-tint:#2456c014;--hover:#0000000a;--hover-line:#b9b7ae;
+--code-bg:#f3f2ec;--shadow:#00000024;--backdrop:#00000059;
+--ask:#8a5a00;--ask-fill:#f2c230;--on-ask:#2a1d00;--ask-line:#c08a10;--ask-bg:#fff8e1;--ask-bg2:#fffcf0;--ask-tint:#f2c23026;--ask-stripe:#b07a00;
+--coord-bg:#eef3fd;--coord-line:#9fb3e3;--coord-tint:#2456c012;--bad-bg:#fdf0ee;--bad-line:#e5a49c;--warn-bg:#fdf5e7;--live-line:#9fb3e3;
+--st-line:#8f8d85;--cell-bg:#faf9f6;--bar-ok:#3b7d4f;--bar-done:#cfcdc5;--bar-done-ink:#2b2b28;--bar-other:#dcdad2;--edge:#a3a199;--edge-wait:#c9c7bf;
+--says:#6b45b8;--says-v:#3d3550;--meter:#e4e2da;
+--r-coder:#2a62c9;--r-reviewer:#a4560e;--r-interface:#23794d;--r-reader:#6f48b8;--r-script:#5d6780;--r-other:#676e7f}
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 var(--sans)}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 var(--sans)}
+a{color:var(--link)}
 code,.mono{font-family:var(--mono);font-size:.92em}
-main{padding:18px 22px 60px}
+main{padding:24px 32px 64px}
 @media(min-width:1250px){body.open main{margin-right:600px}}
-h1{font-size:20px;margin:0}
-h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:26px 0 10px;font-weight:600}
+h1{font-size:22px;margin:0;letter-spacing:-.01em}
+h2{font-size:17px;color:var(--text);margin:32px 0 12px;font-weight:700}
 .dim{color:var(--dim)}.faint{color:var(--faint)}
 header.top{display:flex;flex-wrap:wrap;gap:10px 24px;align-items:flex-start;justify-content:space-between}
 .titlebar{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 select{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:13px var(--mono);max-width:360px}
 .cards{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
-.stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;min-width:130px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 16px;min-width:130px}
 .stat .k{font-size:12px;color:var(--dim)}.stat .v{font-size:19px;font-weight:600;margin-top:2px}
-.stat.wide{min-width:260px}
+.stat.wide{min-width:260px;max-width:100%;overflow-x:auto}
 .bigstate{font-size:22px;font-weight:700}
 .badge{display:inline-block;border-radius:5px;padding:1px 8px;font-size:12.5px;font-weight:600;border:1px solid currentColor;max-width:100%}
 .b-running{color:var(--run)}.b-accepted,.b-PASS{color:var(--ok)}.b-failed{color:var(--bad)}.b-repairing,.b-retrying{color:var(--rep)}
 .b-waiting,.b-ready{color:var(--wait)}.b-integrating{color:var(--int)}
-.b-waiting-for-human{color:#ffd24a;background:#ffd24a1f}.s-waiting-for-human{border-left-color:#ffd24a;box-shadow:0 0 0 1px #ffd24a88}
-.ask{background:#2a2410;border:2px solid #ffd24a;border-radius:10px;padding:14px 18px;margin:16px 0 4px}
-.ask h3{margin:0 0 6px;font-size:18px;color:#ffd24a}
+.b-waiting-for-human{color:var(--ask);background:var(--ask-tint)}.s-waiting-for-human{border-left-color:var(--ask-line);box-shadow:0 0 0 1px var(--ask-line)}
+.ask{background:var(--ask-bg);border:1px solid var(--ask-line);border-radius:12px;padding:16px 20px;margin:16px 0 4px}
+.ask h3{margin:0 0 6px;font-size:18px;color:var(--ask)}
 .ask .when{font-size:13px;color:var(--dim);margin-bottom:8px}
 .ask .l{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin:10px 0 3px}
-.ask .req{white-space:pre-wrap;word-break:break-word;font-size:16px;line-height:1.45;background:#1a1608;border:1px solid #ffd24a66;border-radius:6px;padding:10px 12px;max-height:240px;overflow:auto}
-.ask textarea{width:100%;min-height:90px;background:#0f1218;color:var(--text);border:1px solid #ffd24a88;border-radius:6px;padding:8px 10px;font:14px/1.4 var(--sans);resize:vertical}
+.ask .req{white-space:pre-wrap;word-break:break-word;font-size:16px;line-height:1.45;background:var(--ask-bg2);border:1px solid var(--ask-line)66;border-radius:6px;padding:10px 12px;max-height:240px;overflow:auto}
+.ask textarea{width:100%;min-height:90px;background:var(--code-bg);color:var(--text);border:1px solid var(--ask-line)88;border-radius:6px;padding:8px 10px;font:14px/1.4 var(--sans);resize:vertical}
 .ask .btns{display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap}
 .ask button{border-radius:6px;padding:7px 16px;font:600 14px var(--sans);cursor:pointer;border:1px solid var(--line);color:var(--text);background:var(--panel2)}
-.ask button.send{background:#ffd24a;color:#1b1500;border-color:#ffd24a}
+.ask button.send{background:var(--ask-fill);color:var(--on-ask);border-color:var(--ask-line)}
 .ask button.abort{color:var(--bad);border-color:var(--bad)}
 .ask button:disabled{opacity:.5;cursor:default}
 .ask .msg2{font-size:13px}
-.ask.coord{background:#141c2a;border:1px solid #6cb0ff88;padding:10px 14px;margin:8px 0}
+.ask.coord{background:var(--coord-bg);border:1px solid var(--coord-line);padding:10px 14px;margin:8px 0}
 .ask.coord h3{font-size:14px;color:var(--run)}
-.ask.coord textarea{border-color:#6cb0ff88}
-.ask.coord button.send{background:var(--panel2);color:var(--text);border-color:#6cb0ff}
-.b-waiting-for-coordinator{color:var(--run);background:#6cb0ff14}.s-waiting-for-coordinator{border-left-color:var(--run)}
+.ask.coord textarea{border-color:var(--coord-line)}
+.ask.coord button.send{background:var(--panel2);color:var(--text);border-color:var(--run)}
+.b-waiting-for-coordinator{color:var(--run);background:var(--coord-tint)}.s-waiting-for-coordinator{border-left-color:var(--run)}
 .qwrap{position:relative}
 .qwrap .req,.qwrap .pre{padding-right:40px}
 button.copybtn,.ask button.copybtn{position:absolute;top:6px;right:8px;display:inline-flex;align-items:center;gap:5px;padding:3px 7px;min-height:26px;border-radius:6px;font:600 12px var(--sans);cursor:pointer;border:1px solid var(--line);color:var(--dim);background:var(--panel2)}
-button.copybtn:hover{color:var(--text);border-color:#59647c}
-button.copybtn:focus-visible{outline:2px solid #8aa4ff;outline-offset:2px}
+button.copybtn:hover{color:var(--text);border-color:var(--hover-line)}
+button.copybtn:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 button.copybtn svg{width:14px;height:14px;flex:none}
 button.copybtn.done,.ask button.copybtn.done{color:var(--ok);border-color:var(--ok)}
 button.copybtn.fail,.ask button.copybtn.fail{color:var(--bad);border-color:var(--bad)}
 .ask button.copybtn:not(.done):not(.fail){color:var(--dim)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .ruling{margin:6px 0;border:1px solid var(--line);border-radius:6px;padding:6px 8px}
-.ruling>summary{cursor:pointer}.ruling:target{border-color:var(--accent,#6ea8ff)}
+.ruling>summary{cursor:pointer}.ruling:target{border-color:var(--accent,var(--focus))}
 .hreq{margin:6px 0;border:1px solid var(--line);border-radius:6px;padding:6px 8px}
 .tok{border-collapse:collapse;font-size:13px;margin-top:4px}
 .tok td,.tok th{padding:2px 12px 2px 0;text-align:left;white-space:nowrap}
 .tok td.n{text-align:right;font-family:var(--mono)}
-#graphwrap{overflow:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:16px;position:relative}
+#graphwrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:16px;position:relative}
 #graph{position:relative;display:inline-block;min-width:100%}
 #edges{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
 .cols{display:flex;gap:40px;align-items:flex-start;position:relative}
 .col{display:flex;flex-direction:column;gap:14px;width:236px;flex:none}
 .node{background:var(--panel2);border:1px solid var(--line);border-left:5px solid var(--wait);border-radius:8px;padding:8px 10px;cursor:pointer;position:relative}
-.node:hover,.node:focus{border-color:#59647c;outline:none}
-.node.sel{box-shadow:0 0 0 2px #8aa4ff}
+.node:hover,.node:focus{border-color:var(--hover-line);outline:none}
+.node.sel{box-shadow:0 0 0 2px var(--focus)}
 .s-running{border-left-color:var(--run)}.s-accepted{border-left-color:var(--ok)}.s-failed{border-left-color:var(--bad)}
 .s-repairing,.s-retrying{border-left-color:var(--rep)}.s-integrating{border-left-color:var(--int)}
 .nhead{display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap}
 .nid{font-family:var(--mono);font-weight:700;font-size:14px;word-break:break-all}
-.nlabel{margin:3px 0 5px;font-size:13.5px;color:#cfd5e2}
+.nlabel{margin:3px 0 5px;font-size:13.5px;color:var(--text2)}
 .nmeta{font-size:12px;margin-bottom:3px}
 .chip{display:inline-flex;align-items:center;gap:5px;font:12px var(--mono);color:var(--text)}
 .chip:before{content:"";width:10px;height:10px;border-radius:3px;background:var(--c)}
@@ -1398,44 +1438,44 @@ button.copybtn.fail,.ask button.copybtn.fail{color:var(--bad);border-color:var(-
 .att div{display:flex;justify-content:space-between;gap:2px 8px;flex-wrap:wrap}
 .cmds{margin-top:6px;font-size:12px}
 .cmd{display:flex;gap:6px;align-items:baseline;padding:1px 0}
-.cmd code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;color:#cfd5e2}
+.cmd code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;color:var(--text2)}
 .cmd .ex{font-family:var(--mono);white-space:nowrap}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--rep)}
 .verd{margin-top:5px;font-size:12.5px}
 .verd .badge{margin:0 4px 3px 0}
-#timeline{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow-x:auto}
+#timeline{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;overflow-x:auto}
 .tl{min-width:640px}
 .tlrow{display:flex;align-items:center;height:24px;cursor:pointer}
-.tlrow:hover{background:#ffffff0a}
-.tlrow.sel{background:#8aa4ff18}
-.tllab{width:200px;flex:none;font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:8px;color:#cfd5e2}
+.tlrow:hover{background:var(--hover)}
+.tlrow.sel{background:var(--sel-tint)}
+.tllab{width:200px;flex:none;font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:8px;color:var(--text2)}
 .tlbar{position:relative;flex:1;height:100%;border-left:1px solid var(--line)}
-.bar{position:absolute;top:4px;height:16px;border-radius:4px;background:var(--c);font:11px/16px var(--mono);color:#0b0e14;padding:0 5px;white-space:nowrap;overflow:hidden;min-width:3px}
+.bar{position:absolute;top:4px;height:16px;border-radius:4px;background:var(--c);font:11px/16px var(--mono);color:var(--on-c);padding:0 5px;white-space:nowrap;overflow:hidden;min-width:3px}
 .bar.run{background-image:repeating-linear-gradient(135deg,#0004 0 6px,#0000 6px 12px)}
 .bar.fail{outline:2px solid var(--bad)}
 .axis{display:flex;margin-left:200px;position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
 .axis span{position:absolute;font:11px var(--mono);color:var(--dim);transform:translateX(-50%)}
 .legend{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:8px;font-size:12px}
 #panel{position:fixed;top:0;right:0;width:580px;max-width:100vw;height:100vh;background:var(--panel);border-left:1px solid var(--line);
-display:none;flex-direction:column;z-index:10;box-shadow:-10px 0 30px #0008}
+display:none;flex-direction:column;z-index:10;box-shadow:-10px 0 30px var(--shadow)}
 body.open #panel{display:flex}
 #panel .phead{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
 #panel .pbody{overflow:auto;padding:12px 16px 40px;flex:1}
 #panel button.x{background:none;border:1px solid var(--line);color:var(--text);border-radius:6px;font-size:18px;line-height:1;padding:4px 10px;cursor:pointer}
-.pre{white-space:pre-wrap;word-break:break-word;background:#0f1218;border:1px solid var(--line);border-radius:6px;padding:8px 10px;font:12.5px/1.45 var(--mono);max-height:220px;overflow:auto;margin:4px 0}
+.pre{white-space:pre-wrap;word-break:break-word;background:var(--code-bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font:12.5px/1.45 var(--mono);max-height:220px;overflow:auto;margin:4px 0}
 .pre.big{max-height:520px}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .tab{border:1px solid var(--line);background:var(--panel2);color:var(--text);border-radius:6px;padding:3px 9px;font:12px var(--mono);cursor:pointer}
-.tab.on{border-color:#8aa4ff;background:#26304d}
+.tab.on{border-color:var(--focus);background:var(--sel-bg)}
 .kv{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;margin:6px 0}
 .kv b{font-family:var(--mono)}
-#tail{max-height:360px;overflow:auto;background:#0f1218;border:1px solid var(--line);border-radius:6px;padding:4px 0}
+#tail{max-height:360px;overflow:auto;background:var(--code-bg);border:1px solid var(--line);border-radius:6px;padding:4px 0}
 .ev{display:flex;gap:8px;padding:2px 8px;font-size:12px;align-items:baseline}
 .ev .t{font:11px var(--mono);color:var(--faint);flex:none}
 .ev .k{font:600 10.5px var(--mono);flex:none;width:56px}
-.ev .v{min-width:0;word-break:break-word;color:#cfd5e2}
-.ev-says .k{color:#c6a6ff}.ev-call .k{color:var(--run)}.ev-result .k{color:var(--ok)}.ev-result.err .k{color:var(--bad)}.ev-start .k,.ev-end .k{color:var(--dim)}
-.ev-says .v{font-style:italic;color:#d9d3ee}
+.ev .v{min-width:0;word-break:break-word;color:var(--text2)}
+.ev-says .k{color:var(--says)}.ev-call .k{color:var(--run)}.ev-result .k{color:var(--ok)}.ev-result.err .k{color:var(--bad)}.ev-start .k,.ev-end .k{color:var(--dim)}
+.ev-says .v{font-style:italic;color:var(--says-v)}
 .checks{width:100%;border-collapse:collapse;font-size:13.5px}
 .checks td{padding:5px 10px 5px 0;border-bottom:1px solid var(--line);vertical-align:top}
 .msg{padding:30px;border:1px dashed var(--line);border-radius:10px;color:var(--dim)}
@@ -1443,8 +1483,316 @@ body.open #panel{display:flex}
 .sect>.l{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin-bottom:3px}
 .tools{display:flex;flex-wrap:wrap;gap:4px 12px;font:12px var(--mono)}
 @media(max-width:900px){main{padding:12px}.col{width:220px}.cols{gap:40px}.stat{min-width:110px}.tllab{width:130px}.axis{margin-left:130px}#panel{width:100vw}}
+/* ---- the queue view: only while the project has a queue (body.q); every class of it starts with q */
+#qrail,#qbar,#qstale{display:none}
+#rvgone[hidden],#rv[hidden],#runview[hidden]{display:none}
+body.q .qshell{display:grid;grid-template-columns:340px minmax(0,1fr);align-items:start}
+body.q main{min-width:0}
+body.q #sel{display:none}
+body.q #qrail{display:flex;flex-direction:column;position:sticky;top:0;height:100vh;height:100dvh;overflow:auto;overscroll-behavior:contain;background:var(--bg2);border-right:1px solid var(--line)}
+body.q #qstale:not(:empty){display:block;margin:0 0 12px;padding:6px 10px;border:1px solid var(--rep);border-radius:6px;color:var(--rep);font-size:13.5px}
+body.q.qold #qtop,body.q.qold #qrlist{opacity:.72}
+.qrbody{display:flex;flex-direction:column;min-height:100%}
+.qstripw{display:none}
+body.q.open .qshell{grid-template-columns:52px minmax(0,1fr)}
+body.q.open .qrbody{display:none}
+body.q.open .qstripw{display:block}
+.qrhead{padding:18px 18px 8px}
+.qproj{font:700 16px var(--mono);overflow-wrap:anywhere}
+.qline{font-size:13px;color:var(--dim);margin-top:3px;overflow-wrap:anywhere}
+.qline b{font-weight:600}.qline b:not([class]){color:var(--text)}
+.qfactl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 16px;margin:16px 0 0;font-size:15px}
+.qfactl dt{color:var(--dim)}.qfactl dd{margin:0;overflow-wrap:anywhere}
+.qends{margin:0;padding-left:20px;font-size:15px;line-height:1.7}
+.qends a{font-family:var(--mono);font-weight:600}
+.qbehind{padding:0;font-size:15px}.qbehind summary{width:auto}
+details.qheld summary{cursor:pointer;width:max-content;max-width:100%}
+.qasklink{display:flex;align-items:center;gap:8px;margin-top:9px;padding:6px 10px;border-radius:7px;background:var(--ask-bg);border:1px solid var(--ask-line);color:var(--ask);font-weight:700;font-size:14px;text-decoration:none}
+.qfilter{padding:6px 18px 4px}
+.qfilter input{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 9px;color:var(--text);font:14px var(--sans)}
+.qfilter input::placeholder{color:var(--faint)}
+h2.qrsec{font-size:13px;font-weight:600;color:var(--dim);margin:14px 18px 4px}
+h3.qgh{margin:6px 0 0;padding:0 8px;font-size:13px}
+.qgb{display:flex;align-items:center;gap:7px;width:100%;background:none;border:0;border-radius:8px;padding:6px 10px;font:600 13px var(--sans);color:var(--dim);cursor:pointer;text-align:left}
+.qgb:hover{background:var(--hover);color:var(--text)}
+.qgb[aria-disabled="true"]{cursor:default}.qgb[aria-disabled="true"]:hover{background:none;color:var(--dim)}
+.qgm{flex:none;width:12px;font-size:12px;line-height:1;color:var(--dim);text-align:center}
+.qgn{font-weight:400;color:var(--faint)}
+.qstripw .qsg{display:block;width:34px;margin-top:6px;padding:3px 0;background:none;border:0;border-top:1px solid var(--line);border-radius:0;font:600 11px var(--sans);color:var(--faint);cursor:pointer;text-align:center}
+.qstripw .qsg:hover{color:var(--text)}.qstripw .qsg[aria-expanded="false"]{color:var(--dim)}
+.qlist{list-style:none;margin:0;padding:0 8px}
+.qlist li[hidden]{display:none}
+.qrow{display:grid;grid-template-columns:20px minmax(10ch,1fr) minmax(0,max-content);grid-template-areas:"mk id time" ". strip strip" ". sub sub";gap:3px 8px;align-items:center;padding:8px 10px;border-radius:10px;text-decoration:none;color:inherit;border:1px solid transparent;position:relative}
+.qrow:hover{background:var(--hover)}
+.qrow[aria-current="page"]{background:var(--panel);border-color:var(--line)}
+.qrow[aria-current="page"]::before{content:"";position:absolute;left:-8px;top:8px;bottom:8px;border-left:3px solid var(--focus);border-radius:2px}
+.qrow>.qmk{grid-area:mk}
+.qrow .qid{grid-area:id;font:700 13px var(--mono);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qrow .qstrip{grid-area:strip}
+.qrow .qtime{grid-area:time;justify-self:end;font-size:12.5px;color:var(--dim);white-space:nowrap;text-align:right;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.qrow .qsub{grid-area:sub;font-size:12.5px;color:var(--dim);min-width:0}
+.qrow .qti{display:block}
+.qrow.qov{grid-template-columns:20px 1fr;grid-template-areas:"mk id"}
+.qrow.qov .qid{font:600 14px var(--sans)}
+.qslot{font:11.5px var(--mono);color:var(--faint)}
+.qwhy{display:block;color:var(--rep);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
+.qwhy.qcut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qaskl{display:flex;align-items:center;gap:6px;margin-top:3px;color:var(--ask);font-weight:700;font-size:12.5px}
+.qaskl.qagent{color:var(--bad)}
+.qnone{padding:4px 16px;color:var(--faint);font-size:13px;margin:0}
+.qlegend{padding:14px 18px 18px;font-size:12px;color:var(--faint);display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:auto}
+.qlegend span{display:inline-flex;gap:4px;align-items:center}
+.qstripw ul{list-style:none;margin:0;padding:8px 0;display:flex;flex-direction:column;align-items:center;gap:4px}
+.qsm{display:grid;place-items:center;width:34px;height:30px;border-radius:6px;text-decoration:none;color:inherit;border:1px solid transparent}
+.qsm:hover{background:var(--hover)}
+.qsm[aria-current="page"]{background:var(--sel-bg);border-color:var(--focus)}
+/* marks: the glyph and the shape carry the state, the colour helps */
+.qmk{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;font:700 11px/1 var(--sans);flex:none;border:2px solid currentColor;color:var(--wait)}
+.qmk-done{background:var(--ok);border-color:var(--ok);color:var(--on-c)}
+.qmk-verified{color:var(--ok)}
+.qmk-merging{color:var(--int)}
+.qmk-running,.qmk-live{color:var(--on-c);background:var(--run);border-color:var(--run)}
+.qmk-sealing,.qmk-reading{color:var(--run)}
+.qmk-blocked,.qmk-held,.qmk-waiting{color:var(--rep);border-radius:4px}
+.qmk-failed{color:var(--bad);border-radius:4px}
+.qmk-cancelled,.qmk-returned,.qmk-ended{color:var(--faint)}
+.qmk-asks{color:var(--on-ask);background:var(--ask-fill);border-color:var(--ask-line);border-radius:4px;font-weight:900}
+.qmk-note{color:var(--faint);border-style:dotted}
+.qmk-ov{border:0;border-radius:3px;color:var(--dim)}
+.qw-running,.qw-sealing,.qw-reading,.qw-live{color:var(--run)}.qw-done,.qw-verified{color:var(--ok)}.qw-failed{color:var(--bad)}
+.qw-blocked,.qw-waiting,.qw-held{color:var(--rep)}.qw-ready,.qw-submitted{color:var(--wait)}.qw-merging{color:var(--int)}.qw-asks{color:var(--ask)}
+.qw-cancelled,.qw-returned{color:var(--faint)}
+.qstrip{display:inline-flex;gap:3px;flex:none;vertical-align:middle}
+.qst{flex:none;width:15px;height:15px;border-radius:3px;display:inline-grid;place-items:center;font:700 10px/1 var(--sans);border:1.5px solid var(--st-line);color:var(--on-c)}
+.qst-done{background:var(--ok);border-color:var(--ok)}
+.qst-failed{background:var(--bad);border-color:var(--bad)}
+.qst-live{background:var(--run);border-color:var(--run)}
+.qst-waiting{border:1.5px dashed var(--wait);color:var(--wait)}
+.qst-asks{background:var(--ask-fill);border-color:var(--ask-line);color:var(--on-ask);font-weight:900}
+/* the narrow screen: the rail is a drawer behind a button */
+@media (max-width:1023px){
+  body.q .qshell{display:block}
+  body.q #qbar{display:flex;position:sticky;top:0;z-index:9;align-items:center;gap:10px;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+  body.q #qrail{position:fixed;inset:0 auto 0 0;width:min(340px,88vw);height:100dvh;margin:0;padding:0;border:0;border-right:1px solid var(--line);box-shadow:10px 0 30px var(--backdrop);color:var(--text);max-height:none}
+  body.q #qrail:not(:popover-open){display:none}
+  body.q #qrail::backdrop{background:var(--backdrop)}
+  body.q.open .qrbody{display:flex}
+  body.q.open .qstripw{display:none}
+  .qrclose{display:flex!important}
+}
+@media (prefers-reduced-motion:no-preference) and (max-width:1023px){ body.q #qrail:popover-open{animation:qslide .18s ease-out} }
+@keyframes qslide{from{transform:translateX(-100%)}}
+.qrclose{display:none;justify-content:flex-end;padding:10px 12px 0}
+.qrclose button,.qmenubtn{background:var(--panel2);border:1px solid var(--line);border-radius:7px;color:var(--text);font:600 14px var(--sans);cursor:pointer;min-height:36px;padding:4px 12px}
+.qmenubtn{display:inline-flex;align-items:center;gap:8px;white-space:nowrap;flex:none}
+.qbars{width:16px;height:12px;background:linear-gradient(var(--text) 0 2px,transparent 2px 5px,var(--text) 5px 7px,transparent 7px 10px,var(--text) 10px 12px)}
+.qbaraskl{display:inline-flex;align-items:center;gap:6px;color:var(--ask);font-weight:700;font-size:14px;text-decoration:none;white-space:nowrap}
+.qwhere{font:600 13px var(--mono);color:var(--dim);margin-left:auto;min-width:0;overflow-wrap:anywhere;text-align:right}
+:where(.qshell) :where(a,button,input,summary,[tabindex]):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+/* the right side */
+#qtop,#qbottom{container-type:inline-size}
+:where(#qtop,#qbottom,#rvgone) a{color:var(--link)}
+.qfacts{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13.5px;color:var(--dim);margin-top:6px}
+.qfacts b{color:var(--text);font-weight:600}
+.qfault{margin-top:10px;padding:10px 14px;border:1px solid var(--bad-line);background:var(--bad-bg);border-radius:12px;font-size:14px;overflow-wrap:anywhere}
+.qinfo{margin-top:8px;padding:2px 0 2px 12px;border-left:3px solid var(--line);font-size:14px;overflow-wrap:anywhere}
+.qinfo.qwarn{border-left-color:var(--rep)}
+
+.qasks{display:grid;gap:12px}
+.qask{background:var(--ask-bg);border:1px solid var(--ask-line);border-radius:12px;padding:14px 18px;min-width:0}
+.qask.qcoord{background:var(--coord-bg);border-color:var(--coord-line)}
+.qask.qagent{background:var(--bad-bg);border-color:var(--bad)}
+.qah{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
+.qkind{font:700 14px var(--sans);color:var(--ask)}
+.qask.qcoord .qkind{color:var(--run)}.qask.qagent .qkind{color:var(--bad)}
+.qtid{font:700 13.5px var(--mono);color:var(--text)}
+.qwaited{margin-left:auto;font-size:13px;color:var(--dim)}
+.qwho{font-size:13.5px;color:var(--dim);margin-top:2px;overflow-wrap:anywhere}
+.qq{margin:8px 0;font-size:15.5px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.qcmd{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px 6px 5px 10px;min-width:0;margin-top:6px}
+.qcmd code{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)}
+.qcopy{flex:none;background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:3px 10px;font:600 12px var(--sans);color:var(--dim);cursor:pointer;min-height:28px}
+.qcopy.qdone{color:var(--ok);border-color:var(--ok)}
+.qgo{display:inline-block;margin-top:8px;font-size:13.5px;color:var(--ask)}
+.qheld{font-size:13px;color:var(--dim);margin-top:8px;overflow-wrap:anywhere}
+.qheld a{font-family:var(--mono);color:var(--text)}
+.qquiet{color:var(--dim);margin:6px 0}
+.qpair{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:18px;margin-top:18px}
+@container (max-width:900px){.qpair{grid-template-columns:minmax(0,1fr)}}
+.qbox{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px 0;min-width:0}
+.qbox h2{margin:0;padding:8px 16px 6px;font-size:15px}
+.qnow{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:2px 10px;align-items:start;padding:7px 14px;text-decoration:none;color:inherit;border-top:1px solid var(--row-line)}
+.qnow:hover{background:var(--hover)}
+.qnow .qwhat{font-size:14px;min-width:0;overflow-wrap:anywhere}
+.qnow .qwhat .qid{font:700 13.5px var(--mono);margin-right:6px}
+.qnow .qd{display:block;font-size:12.5px;color:var(--dim)}
+.qnow .qtm{font-size:13px;color:var(--dim);white-space:nowrap;text-align:right}
+.qnow .qtm small{display:block;font:11.5px var(--mono);color:var(--faint)}
+.qfeed{list-style:none;margin:0;padding:0}
+.qfeed li{display:grid;grid-template-columns:48px 20px minmax(0,1fr);gap:8px;align-items:start;padding:6px 14px;border-top:1px solid var(--row-line);font-size:13.5px}
+.qfeed .qt{font:12px var(--mono);color:var(--faint);padding-top:2px}
+.qfeed .qwy{display:block;color:var(--dim);font-size:12.5px;overflow-wrap:anywhere}
+.qfeed .qid{font:700 13px var(--mono);margin-right:6px}
+.qmore{padding:4px 14px 6px;font-size:13px;color:var(--dim)}
+.qmore summary{cursor:pointer;width:max-content;max-width:100%}
+.qgroup{margin:0 0 14px}
+.qgroup h3{font-size:14px;font-weight:700;margin:0;padding:12px 14px 6px;color:var(--text)}
+
+.qtable{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.qthead,.qtrow{display:grid;grid-template-columns:22px minmax(180px,1.6fr) minmax(104px,.75fr) repeat(5,minmax(66px,.55fr)) 52px minmax(76px,.6fr);gap:0 10px;align-items:center;padding:0 14px}
+.qthead{font-size:12.5px;font-weight:600;color:var(--dim);padding-top:8px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.qtrow{padding-top:7px;padding-bottom:7px;text-decoration:none;color:inherit;border-top:1px solid var(--row-line);min-height:44px}
+.qtrow:hover{background:var(--hover)}
+.qtt{min-width:0;overflow-wrap:anywhere}
+.qtt .qid{font:700 13px var(--mono);margin-right:6px}
+.qtt .qtitle{font-size:14px}
+.qsw{font-size:13.5px}
+.qsw .qsince{display:block;font-size:12px;color:var(--dim)}
+.qcells{display:contents}
+.qcell{display:flex;align-items:center;gap:6px;font-size:13px;min-width:0}
+.qcell .qv{display:flex;flex-direction:column;line-height:1.2;min-width:0}
+.qcell .qv small{font-size:11.5px;color:var(--faint)}
+.qcell.qc-none .qv{color:var(--faint)}
+.qcap{display:none}
+.qtslot{font:12.5px var(--mono);color:var(--dim);text-align:center}
+.qtcost{font-size:12.5px;color:var(--dim);text-align:right;overflow-wrap:anywhere}
+@container (max-width:899px){
+  .qthead{display:none}
+  .qtrow{grid-template-columns:22px minmax(0,1fr) auto;grid-template-areas:"mk tt sw" "st st st" "ft ft ft";gap:4px 10px;padding:10px 12px}
+  .qtrow>.qmk{grid-area:mk;align-self:start;margin-top:1px}
+  .qtt{grid-area:tt}
+  .qsw{grid-area:sw;text-align:right;align-self:start}
+  .qcells{grid-area:st;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;margin-top:2px}
+  .qcell{flex-direction:column;align-items:flex-start;gap:2px;background:var(--cell-bg);border:1px solid var(--row-line);border-radius:6px;padding:4px 6px}
+  .qcap{display:block;font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}
+  .qfoot{grid-area:ft;display:flex;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--dim)}
+  .qtslot,.qtcost{text-align:left}
+}
+@container (min-width:900px){ .qfoot{display:contents} .qslotw{display:none} }
+@container (max-width:520px){ .qcell .qv small{display:none} }
+/* places on one time axis */
+.qtl{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px 12px;margin:0}
+.qtlg{position:relative}
+.qlane{display:grid;grid-template-columns:104px minmax(0,1fr);align-items:center;height:28px}
+.qlane .qll{font:12px var(--mono);color:var(--dim);white-space:nowrap}
+.qlane .qlt{position:relative;height:100%;border-left:1px solid var(--line)}
+.qlane.qsep{border-top:1px solid var(--row-line)}
+.qlane.qthin{height:16px}.qlane.qthin .qbar{top:3px;height:10px}
+.qbar{position:absolute;top:5px;height:18px;border-radius:4px;font:600 11px/18px var(--mono);color:var(--on-c);padding:0 4px;white-space:nowrap;overflow:hidden;min-width:3px;text-decoration:none;display:block}
+.qbar.qb-verified,.qbar.qb-done-run{background:var(--bar-ok)}
+.qbar.qb-done{background:var(--bar-done);color:var(--bar-done-ink)}
+.qbar.qb-live{background:var(--run);background-image:repeating-linear-gradient(135deg,#0003 0 6px,#0000 6px 12px)}
+.qbar.qb-bad{background:var(--bad-bg);color:var(--bad);box-shadow:inset 0 0 0 1.5px var(--bad)}
+.qbar.qb-other{background:var(--bar-other);color:var(--text)}
+.qwait{position:absolute;bottom:2px;height:7px;border-radius:2px;background:repeating-linear-gradient(135deg,var(--ask-fill) 0 4px,var(--ask-stripe) 4px 8px);pointer-events:none}
+.qaxis{display:grid;grid-template-columns:104px minmax(0,1fr);height:20px;margin-bottom:2px}
+.qaxis .qax{position:relative;border-bottom:1px solid var(--line)}
+.qaxis .qax span{position:absolute;font:11px var(--mono);color:var(--dim);transform:translateX(-50%);white-space:nowrap}
+.qnowline{position:absolute;top:0;bottom:0;border-left:2px solid var(--text);pointer-events:none}
+.qtlkey{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;color:var(--dim);margin-top:8px}
+.qtlkey i{display:inline-block;width:22px;height:10px;border-radius:3px;vertical-align:-1px;margin-right:5px}
+@container (max-width:599px){ .qlane,.qaxis{grid-template-columns:64px minmax(0,1fr)} .qlane .qll{font-size:10.5px} .qbar{font-size:10px} }
+.qtotals,.qcards{display:flex;flex-wrap:wrap;gap:10px}
+.qstat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;flex:1 1 150px;min-width:0}
+.qstat .qk{font-size:12px;color:var(--dim)}
+.qstat .qvv{font-size:19px;font-weight:600;margin-top:2px;overflow-wrap:anywhere}
+.qstat .qdd{font-size:12.5px;color:var(--dim);overflow-wrap:anywhere}
+.qstat.qwide{flex:2 1 300px}
+.qmeter{height:6px;background:var(--meter);border-radius:3px;margin-top:6px;overflow:hidden}
+.qmeter i{display:block;height:100%;background:var(--run)}
+.qmeter.qm-warn i{background:var(--rep)}.qmeter.qm-bad i{background:var(--bad)}
+/* the overview: one fact, five numbers, the questions, the tasks in work as cards */
+.qovtop{display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center;justify-content:space-between}
+.qovtop h1{font-size:30px;line-height:1.2}
+.qswitch{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.qswitch a{padding:5px 14px;border-radius:7px;text-decoration:none;color:var(--dim);font-weight:600;font-size:14px}
+.qswitch a[aria-current="page"]{background:var(--panel2);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+.qquietl{margin:8px 0 0;color:var(--dim);font-size:15px;overflow-wrap:anywhere}
+.qprog{display:flex;height:12px;border-radius:6px;background:var(--meter);overflow:hidden;margin:22px 0 14px}
+.qprog i{display:block;height:100%}
+.qp-merged{background:var(--bar-ok)}.qp-failed{background:var(--bad)}.qp-held{background:var(--rep)}.qp-work{background:var(--run)}
+.qtiles{display:flex;gap:12px 40px;align-items:flex-start}
+.qtiles>.qtset{display:flex;flex-wrap:wrap;gap:12px;min-width:0;flex:0 1 auto}
+.qtile.qt-q{flex:none}
+.qtile.qt-q{position:relative}
+.qtile.qt-q::before{content:"";position:absolute;left:-21px;top:10px;bottom:10px;border-left:1px solid var(--st-line)}
+.qtile{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 22px 14px 18px;min-width:150px;flex:0 1 auto}
+.qtile b{display:block;font-size:34px;line-height:1.15;font-weight:700}
+.qtile span{display:block;color:var(--dim);font-size:15px;margin-top:4px}
+.qtile.qt-bad b{color:var(--bad)}.qtile.qt-held b{color:var(--rep)}.qtile.qt-ask b{color:var(--ask)}
+#qo-asks{margin-top:14px}
+#qo-asks>.qquiet{font-size:15px}
+.qcgroup{margin-top:28px}
+.qcgroup h2{margin:0 0 12px}
+.qcard{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 20px;margin-bottom:10px;min-width:0}
+.qct{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
+.qcid{font:700 15px var(--mono);color:var(--text);text-decoration:none;overflow-wrap:anywhere}
+.qcid:hover{text-decoration:underline}
+.qrev{color:var(--dim);font-size:15px}
+.qchip{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:0 10px;font-size:13px;line-height:22px;white-space:nowrap}
+.qage{margin-left:auto;color:var(--dim);font-size:14px;white-space:nowrap}
+.qctitle{font-size:16px;margin-top:6px;overflow-wrap:anywhere}
+.qcwhy{color:var(--dim);font-size:14px;margin-top:6px;overflow-wrap:anywhere}
+@media (max-width:599px){ .qovtop h1{font-size:24px} .qtile{min-width:0;flex:1 1 calc(50% - 6px);padding:12px 14px} .qtiles{flex-wrap:wrap;row-gap:28px} .qtiles>.qtset{flex:1 1 100%} .qtile.qt-q{flex:0 1 calc(50% - 6px)} .qtile.qt-q::before{left:0;right:0;top:-15px;bottom:auto;border-left:0;border-top:1px solid var(--st-line)} .qtile b{font-size:28px} .qcard{padding:12px 14px} }
+/* a task */
+.qthd{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:flex-start;justify-content:space-between}
+.qidl{font:700 14px var(--mono);color:var(--dim);overflow-wrap:anywhere}
+.qthd h1{margin-top:2px;overflow-wrap:anywhere}
+.qbig{display:flex;align-items:center;gap:8px;font-size:19px;font-weight:700}
+.qbig .qmk{width:22px;height:22px;font-size:13px}
+.qstages{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+@container (max-width:599px){.qstages{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.qsb{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;min-width:0}
+.qsb .qh{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--dim);font-weight:600}
+.qsb .qvv{font-size:16px;font-weight:600;margin-top:3px}
+.qsb .qdd{font-size:12.5px;color:var(--dim)}
+.qsb.qs-live{border-color:var(--live-line)}.qsb.qs-failed{border-color:var(--bad-line)}.qsb.qs-asks{border-color:var(--ask-line)}
+.qstop{margin-top:4px;padding:12px 16px;border:1px solid var(--bad-line);border-radius:12px;background:var(--bad-bg)}
+.qstop p{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.qwaits p{margin:6px 0;overflow-wrap:anywhere}
+.qtabs{display:flex;overflow-x:auto;border-bottom:1px solid var(--line);margin-top:4px;scrollbar-width:thin}
+.qtabs [role="tablist"]{display:flex;gap:2px}
+.qtab{flex:none;position:relative;background:none;border:0;padding:8px 14px 10px;cursor:pointer;color:var(--dim);font:600 13.5px var(--sans);text-align:left}
+.qtab .qrn{display:block;font:12px var(--mono);color:var(--faint);font-weight:400}
+.qtab[aria-selected="true"]{color:var(--text)}
+.qtab[aria-selected="true"]::after{content:"";position:absolute;inset:auto 6px 0;border-bottom:3px solid var(--text)}
+.qtab:disabled{cursor:default;color:var(--faint);border-left:1px dashed var(--line)}
+.qtab .qvd{font-weight:400;font-size:12.5px;margin-left:4px}
+body.q #runview{margin-top:14px}
+body.q #runview #rv>header.top{padding-top:4px}
+.qhist{list-style:none;margin:0;padding:4px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.qhist li{display:grid;grid-template-columns:96px 20px 84px minmax(0,1fr) auto;gap:8px;align-items:start;padding:7px 14px;font-size:13.5px}
+.qhist li:first-child{border-top:0}
+.qhist .qt{font:12px var(--mono);color:var(--faint);padding-top:2px}
+.qhist .qwy{overflow-wrap:anywhere}
+.qhist .qlast{font-size:12px;color:var(--dim);white-space:nowrap;text-align:right}
+.qhist details{grid-column:1/-1}
+.qhist details>ol{list-style:none;margin:6px 0 0;padding:0}
+@container (max-width:599px){
+  .qhist li{grid-template-columns:20px minmax(0,1fr);gap:2px 8px}
+  .qhist li>*{grid-column:2}
+  .qhist li>.qmk{grid-row:1/span 4;grid-column:1}
+  .qhist .qlast{text-align:left;white-space:normal}
+}
+.qfactsl{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:13.5px;color:var(--dim);margin:8px 0}
+.qfactsl b{color:var(--text)}
+.qnodes{border-collapse:collapse;font-size:13px}
+.qnodes td,.qnodes th{padding:3px 14px 3px 0;text-align:left}
+@media (max-width:599px){ main{padding:16px 14px 60px} .qask{padding:10px 12px} .qwaited{margin-left:0} }
 </style></head><body>
+<div class="qshell" id="qshell">
+<div id="qbar"><button type="button" class="qmenubtn" id="qmenu" aria-expanded="false" aria-controls="qrail"><span class="qbars" aria-hidden="true"></span><span id="qmenulabel">Tasks</span></button><span id="qbarasks"></span><span class="qwhere" id="qwhere"></span></div>
+<nav id="qrail" aria-label="Queue and runs">
+<div class="qrbody"><div class="qrclose"><button type="button" id="qclose">Close</button></div>
+<div id="qrhead" class="qrhead"><div class="qline">Reading the queue...</div></div>
+<div class="qfilter"><label class="sr" for="qfilter">Filter the tasks and runs</label><input id="qfilter" type="search" placeholder="Filter: id, title, state" autocomplete="off"></div>
+<div id="qrlist"></div></div>
+<div class="qstripw" id="qstrip"></div>
+</nav>
 <main>
+<div id="qstale" role="status"></div>
+<div id="qtop"></div>
+<div id="runview"><div id="rv">
 <header class="top"><div><div class="titlebar"><h1 id="title">Run</h1><select id="sel" aria-label="Choose a run"></select></div>
 <div id="sub" class="dim" style="margin-top:4px"></div></div><div id="state"></div></header>
 <div id="human"></div><div id="copylive" class="sr" aria-live="polite"></div>
@@ -1454,17 +1802,303 @@ body.open #panel{display:flex}
 <h2>Timeline</h2><div id="timeline"></div>
 <div id="gradewrap"></div>
 <div id="note" class="dim" style="margin-top:24px;font-size:12px"></div>
+</div><div id="rvgone" hidden></div></div>
+<div id="qbottom"></div>
 </main>
+</div>
 <aside id="panel"><div class="phead" id="phead"></div><div class="pbody" id="pbody"></div></aside>
 <script>
-const RUN = __RUN__;
+let RUN = __RUN__;   // the run the run view shows; the queue view changes it ('' for none)
+const START = __START__;   // {named: a run was named in the address or on the command line, queue: the project has a queue}
+// QUEUE-PURE-BEGIN: the queue view's functions that touch no page (tests/test_queue_page.py runs them under node)
+const Q_STAGES = [['read', 'read'], ['seal', 'seal'], ['run', 'run'], ['hidden', 'hidden check'], ['merge', 'merge']];
+const Q_WORK = ['reading', 'sealing', 'running', 'waiting', 'merging'];
+const Q_TURN = ['submitted', 'blocked', 'ready', 'verified'];
+const Q_END = ['done', 'cancelled', 'returned'];
+const Q_GROUPS = [['asks', 'Needs an answer'], ['work', 'Working'], ['turn', 'Waiting its turn'], ['stopped', 'Held or stopped'], ['end', 'Finished']];
+const Q_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// the sentences of the dispatcher's reasons that name a task (pangoloop/queuedata.py NAMES_A_TASK)
+const Q_NAMES_A_TASK = [/it waits for (\S+) \(/g, /must see (\S+), which/g, /the earlier task (\S+) \(/g, /overlaps the task (\S+) \(/g];
+function qEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// seconds in a person's units: 35 s, 4 min, 1 h 12 min, 2 d 3 h; null is "not known", never 0
+function secondsText(s){
+  if (s == null || typeof s !== 'number' || !isFinite(s)) return 'not known';
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + ' s';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + ' min';
+  const h = Math.floor(m / 60), mm = m % 60;
+  if (h < 24) return mm ? `${h} h ${mm} min` : `${h} h`;
+  const d = Math.floor(h / 24), hh = h % 24;
+  return hh ? `${d} d ${hh} h` : `${d} d`;
+}
+function epochOf(iso){ if (!iso) return null; const t = Date.parse(iso); return isNaN(t) ? null : t / 1000; }
+// a moment as a local clock time, with the date when it is not the day of `nowMs`
+function momentText(iso, nowMs){
+  const t = iso ? Date.parse(iso) : NaN;
+  if (isNaN(t)) return 'not known';
+  const d = new Date(t), n = new Date(nowMs);
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  if (d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()) return hm;
+  return `${Q_MONTHS[d.getMonth()]} ${d.getDate()}${d.getFullYear() !== n.getFullYear() ? ' ' + d.getFullYear() : ''}, ${hm}`;
+}
+function qDec(s){ try { return decodeURIComponent(s); } catch (e) { return s; } }
+// the address: #/ the overview, #/details the details of the queue, #/task/<id>, #/task/<id>/run/<run>, #/run/<run>; an open node adds /node/<id>.
+// view is null for an address of the page of one run (#node=<id>, or nothing that starts with #/)
+function parseRoute(hash){
+  const h = String(hash || '').replace(/^#/, '');
+  const out = {view: null, task: null, run: null, node: null};
+  if (!h.startsWith('/')) { const m = h.match(/^node=(.+)$/); if (m) out.node = qDec(m[1]); return out; }
+  const p = h.slice(1).split('/').filter(Boolean).map(qDec);
+  out.view = 'overview';
+  let i = 0;
+  if (p[0] === 'task' && p[1]) { out.view = 'task'; out.task = p[1]; i = 2; if (p[2] === 'run' && p[3]) { out.run = p[3]; i = 4; } }
+  else if (p[0] === 'run' && p[1]) { out.view = 'run'; out.run = p[1]; i = 2; }
+  else if (p[0] === 'details') out.view = 'details';
+  if (out.view !== 'overview' && out.view !== 'details' && p[i] === 'node' && p[i + 1]) out.node = p[i + 1];
+  return out;
+}
+function routeHash(r){
+  const e = encodeURIComponent;
+  let h = '#/';
+  if (r.view === 'task' && r.task) h += 'task/' + e(r.task) + (r.run ? '/run/' + e(r.run) : '');
+  else if (r.view === 'run' && r.run) h += 'run/' + e(r.run);
+  else if (r.view === 'details') return h + 'details';
+  else return h;
+  return h + (r.node ? '/node/' + e(r.node) : '');
+}
+function groupOf(t){
+  if ((t.ask_ids || []).length) return 'asks';
+  if (Q_WORK.includes(t.state)) return 'work';
+  if (Q_TURN.includes(t.state)) return 'turn';
+  if (Q_END.includes(t.state)) return 'end';
+  return 'stopped';   // failed with no open ask (judged), held, a state this page does not know
+}
+// the tasks by what they need, in the queue's order inside each group; empty groups are left out
+function groupTasks(tasks){
+  return Q_GROUPS.map(([key, label]) => ({key, label, tasks: (tasks || []).filter(t => groupOf(t) === key)})).filter(g => g.tasks.length);
+}
+function namedTasks(reason){
+  const out = [];
+  for (const re of Q_NAMES_A_TASK) for (const m of String(reason || '').matchAll(new RegExp(re.source, 'g'))) if (!out.includes(m[1])) out.push(m[1]);
+  return out;
+}
+// what a task waits for: the tasks its reasons name, and the reasons that name none (whole)
+function waitSummary(reasons){
+  const names = [], plain = [];
+  for (const r of reasons || []) { const n = namedTasks(r); if (n.length) { for (const x of n) if (!names.includes(x)) names.push(x); } else plain.push(r); }
+  return {names, plain};
+}
+// the chains of waits, from the document's `blocks` (X in Y.blocks: X waits for Y), followed to their ends
+function waitChains(tasks){
+  const ids = new Set((tasks || []).map(t => t.id)), waitsOn = {}, behind = {}, ends = {};
+  for (const t of tasks || []) waitsOn[t.id] = [];
+  for (const t of tasks || []) for (const b of t.blocks || []) if (ids.has(b) && b !== t.id && !waitsOn[b].includes(t.id)) waitsOn[b].push(t.id);
+  for (const t of tasks || []) {
+    const seen = new Set([t.id]), todo = [...(t.blocks || [])].filter(x => ids.has(x));
+    while (todo.length) { const x = todo.shift(); if (seen.has(x)) continue; seen.add(x); for (const b of (tasks.find(y => y.id === x) || {}).blocks || []) if (ids.has(b)) todo.push(b); }
+    seen.delete(t.id); behind[t.id] = [...seen];
+  }
+  for (const t of tasks || []) {
+    if (!waitsOn[t.id].length) { ends[t.id] = []; continue; }
+    const seen = new Set([t.id]), todo = [...waitsOn[t.id]], found = [];
+    while (todo.length) { const x = todo.shift(); if (seen.has(x)) continue; seen.add(x); if (waitsOn[x].length) todo.push(...waitsOn[x]); else if (!found.includes(x)) found.push(x); }
+    ends[t.id] = found;
+  }
+  return {waitsOn, behind, ends};
+}
+// the overview's one line: how many tasks wait, and the few tasks all their chains end at ({total, ends: [{id, count}]})
+function chainSummary(tasks){
+  const c = waitChains(tasks), waiting = (tasks || []).filter(t => c.waitsOn[t.id].length), count = {};
+  for (const t of waiting) for (const e of c.ends[t.id]) count[e] = (count[e] || 0) + 1;
+  const order = (tasks || []).map(t => t.id);
+  const ends = Object.keys(count).map(id => ({id, count: count[id]})).sort((a, b) => b.count - a.count || order.indexOf(a.id) - order.indexOf(b.id));
+  return {total: waiting.length, ends};
+}
+function money(v){ return '$' + (v > 0 && v < 0.01 ? v.toFixed(4) : v.toFixed(2)); }
+// the cost of a task's runs: the engine's own words for one run; a sum only of what is known
+function costOfRuns(runs){
+  if (!runs || !runs.length) return null;
+  if (runs.length === 1) return runs[0].cost_text || (runs[0].cost_usd != null ? money(runs[0].cost_usd) : 'not known');
+  let sum = 0, known = 0, whole = 0;
+  for (const r of runs) if (r.cost_usd != null) { sum += r.cost_usd; known++; if (!r.cost_partial) whole++; }
+  if (whole === runs.length) return money(sum);
+  const missing = runs.length - whole;
+  return (known && sum > 0 ? 'at least ' + money(sum) : 'not known') + ` (${missing} of ${runs.length} runs not wholly priced)`;
+}
+function askTitle(a){
+  if (a.kind === 'request') return a.for === 'person' ? 'Asks you' : 'Asks the coordinator';
+  return {failed: 'Failed: needs a judgement', baseline: 'The baseline fails', templates: 'Templates are missing', missed: 'The experiment missed',
+          'merge-failed': 'The merge failed', 'merge-waiting': 'The merge waits', returned: 'A reader returned the card'}[a.kind] || 'Asks: ' + a.kind;
+}
+function askedOf(a){ return {person: 'the person', coordinator: 'the coordinator', 'main-agent': 'the main agent'}[a.for] || String(a.for || 'not known'); }
+// the commands that answer an ask: built for a request, else the engine's own from its sentence
+function askCommands(a){
+  if (a.kind === 'request') return [`pangoloop queue answer ${a.id}${a.for === 'person' ? ' --by person' : ''} --text "..."`];
+  const out = [];
+  for (const m of String(a.question || '').matchAll(/`([^`]+)`/g)) {
+    let c = m[1].trim();
+    if (/^(queue|task|requests|resume|cleanup) /.test(c)) c = 'pangoloop ' + c;
+    if (/^pangoloop /.test(c) && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+// the events of the last hour before `asOf` that a person reads: state changes and the notes of people or agents, newest first
+function feedItems(tasks, asOf){
+  const cut = epochOf(asOf) - 3600, out = [];
+  for (const t of tasks || []) for (const e of t.events || []) {
+    const at = epochOf(e.at);
+    if (at != null && at >= cut && (e.state || e.who !== 'dispatcher')) out.push({task: t.id, at, event: e});
+  }
+  return out.sort((a, b) => b.at - a.at);
+}
+// a history event a person needs to see unfolded: a state change, or a note not of the dispatcher (an answer, a ruling)
+function eventShown(e){ return !!e.state || (e.who && e.who !== 'dispatcher'); }
+// the stages still to come that will have a run (a disabled tab each); none for a task that has ended or failed
+function upcomingStages(t){
+  if (Q_END.includes(t.state) || t.state === 'failed') return [];
+  const st = t.stages || {}, have = new Set((t.runs || []).map(r => r.stage)), out = [];
+  for (const k of ['seal', 'run', 'merge']) if (!have.has(k) && ['not_reached', 'waiting'].includes((st[k] || {}).state || 'not_reached')) out.push(k);
+  return out;
+}
+// the rows of the places on one time axis: run lanes by the slot the document gives, the others by overlap; a wait for an
+// answer goes on the row of its run
+function laneRows(spans){
+  const rows = [], base = (spans || []).filter(s => s.state !== 'waiting_for_answer');
+  const end = s => s.ended ? epochOf(s.ended) : Infinity;
+  for (const lane of ['read', 'seal', 'run', 'merge']) {
+    const mine = base.filter(s => s.lane === lane), lr = [];
+    if (lane === 'run') for (const sl of [...new Set(mine.filter(s => s.slot != null).map(s => s.slot))].sort((a, b) => a - b))
+      lr.push({lane, label: 'run slot ' + sl, items: mine.filter(s => s.slot === sl), waits: []});
+    const free = [];
+    for (const s of mine.filter(s => lane !== 'run' || s.slot == null)) {
+      const a = epochOf(s.started), b = end(s);
+      let row = free.find(r => r.items.every(o => end(o) <= a || b <= epochOf(o.started)));
+      if (!row) { row = {lane, label: lane + (lane === 'run' ? ' (no slot)' : '') + ' ' + (free.length + 1), items: [], waits: []}; free.push(row); }
+      row.items.push(s);
+    }
+    if (free.length === 1 && lane !== 'run') free[0].label = lane;
+    rows.push(...lr, ...free);
+  }
+  for (const w of (spans || []).filter(s => s.state === 'waiting_for_answer')) {
+    const row = rows.find(r => r.items.some(i => i.run && i.run === w.run));
+    if (row) row.waits.push(w);
+  }
+  return rows;
+}
+// the kind of a task, shared by the tiles (queueCounts) and the rail (railGroups) so that the two never disagree about a task
+const Q_NOW = ['reading', 'sealing', 'running', 'merging'];   // in work now, and `waiting` while its run is live
+function countKind(t){   // 'merged', 'failed', 'held', 'work', 'waiting', 'ended', or 'other'; every task has exactly one
+  const s = t.state;
+  if (s === 'done') return 'merged';
+  if (s === 'failed') return 'failed';
+  if (s === 'held') return 'held';
+  if (Q_NOW.includes(s) || (s === 'waiting' && (t.runs || []).some(r => r.live))) return 'work';
+  if (Q_TURN.includes(s)) return 'waiting';
+  if (s === 'returned' || s === 'cancelled') return 'ended';
+  return 'other';
+}
+/* The numbers of the overview, the one source of its tiles, its bar and its headline. Every task is in exactly one kind (countKind):
+   merged (done), failed, held, in work now (reading, sealing, running, merging, and waiting while its run is live), waiting their turn
+   (submitted, blocked, ready, verified), returned or cancelled, other (waiting with no live run, a state this page does not know; their
+   words in otherStates). tiles: the task tiles in the order of the rail's groups read as a whole, merged first as the headline is;
+   merged, failed, in work now and waiting their turn always, the others only when not 0. The tiles add up to total. questions: the
+   open asks; they are not tasks of their own (a task that asks is also in one of the kinds), so they are not a tile of the sum. */
+function queueCounts(tasks, asks){
+  const out = {total: (tasks || []).length, merged: 0, failed: 0, held: 0, work: 0, waiting: 0, ended: 0, other: 0, otherStates: [],
+               questions: (asks || []).length, tiles: []};
+  for (const t of tasks || []) {
+    const k = countKind(t);
+    out[k]++;
+    if (k === 'other') { const w = t.state === 'waiting' ? 'waiting with no live run' : String(t.state); if (!out.otherStates.includes(w)) out.otherStates.push(w); }
+  }
+  out.tiles = [['merged', 'merged'], ['failed', 'failed'], ['held', 'held'], ['work', 'in work now'], ['waiting', 'waiting their turn'],
+    ['ended', 'returned or cancelled'], ['other', 'other: ' + out.otherStates.join(', ')]]
+    .filter(([k]) => ['merged', 'failed', 'work', 'waiting'].includes(k) || out[k] > 0).map(([k, label]) => [k, label, out[k]]);
+  return out;
+}
+/* The rail's groups, most urgent first; every task is in exactly one. asks: a task with an open ask (`ask_ids`) that has not failed (a
+   failed task stays under Failed; its row says it needs a judgement); failed; held; running (`running`, and `waiting` while its run is
+   live); merging; sealing; reading; turn (submitted, blocked, ready, verified); merged (done, the newest by `since` first); ended
+   (returned, cancelled); other (`waiting` with no live run and no ask, a state this page does not know). The four work groups are what
+   queueCounts counts as in work, turn its waiting, and every other group is the kind of the same name (through countKind). The queue's order inside a
+   group, except merged. Empty groups are left out. */
+const Q_RAIL_GROUPS = [['asks', 'Asks you'], ['failed', 'Failed'], ['held', 'Held'], ['running', 'Running'], ['merging', 'Merging'],
+  ['sealing', 'Hidden tests are being written'], ['reading', 'Being read'], ['turn', 'Waiting their turn'], ['merged', 'Merged'],
+  ['ended', 'Returned or cancelled'], ['other', 'Other states']];
+function railGroupOf(t){
+  if (t.state !== 'failed' && (t.ask_ids || []).length) return 'asks';
+  const k = countKind(t);
+  if (k === 'waiting') return 'turn';
+  if (k === 'work') return t.state === 'waiting' ? 'running' : t.state;
+  return k;   // merged, failed, held, ended, other: the same key in both
+}
+function railGroups(tasks){
+  const groups = Q_RAIL_GROUPS.map(([key, label]) => ({key, label, tasks: (tasks || []).filter(t => railGroupOf(t) === key)}));
+  const merged = groups.find(g => g.key === 'merged'), at = t => { const e = epochOf(t.since); return e == null ? -Infinity : e; };
+  merged.tasks = merged.tasks.map((t, i) => [t, i]).sort((a, b) => (at(b[0]) - at(a[0])) || a[1] - b[1]).map(x => x[0]);
+  return groups.filter(g => g.tasks.length);
+}
+/* Whether a group of the rail is open. stored: the person's choices for this queue, {key: true when folded, false when open};
+   filtering: the filter has text (a group with a match is open whatever was stored, and the stored choice stays); revealed: the groups
+   opened for the view because the chosen task is in them. Nothing stored yet: Merged and Returned or cancelled are folded, the rest open. */
+const Q_RAIL_FOLDED_FIRST = ['merged', 'ended'];
+function railOpen(key, stored, filtering, revealed){
+  if (filtering || (revealed || []).includes(key)) return true;
+  const own = stored && Object.prototype.hasOwnProperty.call(stored, key) ? stored[key] : null;
+  return typeof own === 'boolean' ? !own : !Q_RAIL_FOLDED_FIRST.includes(key);
+}
+// a click on the heading of a group that was open (openNow) or folded: the new stored choices; the other groups' choices stay
+function railToggle(stored, key, openNow){ return Object.assign({}, stored || {}, {[key]: !!openNow}); }
+// the groups as the filter shows them: `shown` the tasks whose text (hay) holds the filter; groups with no match are left out
+function railFiltered(groups, filter, hay){
+  const f = String(filter || '').trim().toLowerCase();
+  return (groups || []).map(g => Object.assign({}, g, {shown: f ? g.tasks.filter(t => String(hay(t)).toLowerCase().includes(f)) : g.tasks}))
+    .filter(g => !f || g.shown.length);
+}
+// the groups of task cards on the overview: failed and held first, then the work, the furthest stage first; tasks that only
+// wait their turn, and finished ones, are not listed (the tiles count them, the rail lists them); empty groups are left out
+const Q_CARD_GROUPS = [['failed', 'Failed', ['failed']], ['held', 'Held', ['held']], ['merging', 'Merging', ['merging']],
+  ['running', 'Running', ['running', 'waiting']], ['sealing', 'Hidden tests are being written', ['sealing']], ['reading', 'Being read', ['reading']]];
+function overviewGroups(tasks){
+  return Q_CARD_GROUPS.map(([key, label, states]) => ({key, label, tasks: (tasks || []).filter(t => states.includes(t.state))})).filter(g => g.tasks.length);
+}
+/* A task's last task run against its limits, in words, so that the time is never read as a share of work done.
+   L is the document's `limit` ({run, run_seconds, working_seconds, max_cost_usd}), runs the task's runs, stop its `stop` sentences.
+   A live run: "12 min of its 30 min limit" with a bar (percent), warn from 80 percent, bad at 100, and "as the engine last saved it"
+   (the document's seconds of a live run lag the engine's last save). A run that is over: "worked 12 min"
+   and "limit 30 min", no bar; "stopped by its limit of 30 min" (bad) only when the engine's own sentence says the time limit stopped it
+   ("stopped by the time limit"). No limit known: the worked time and "the limit of its run is not known". cost: the small line of the
+   cost tile ("limit $2.00 per run", or "stopped by its limit of $2.00 per run" from "stopped by the cost limit"). null without L. */
+function limitReading(L, runs, stop){
+  if (!L) return null;
+  const r = (runs || []).find(x => x.run === L.run) || {}, used = L.working_seconds, lim = L.run_seconds;
+  const m = (stop || []).map(x => String(x).match(/^stopped by the (time|cost) limit\b/)).find(Boolean), by = m ? m[1] : null;
+  const out = {value: '', small: '', bar: null, level: '', cost: null, costLevel: ''};
+  if (L.max_cost_usd != null) { out.cost = by === 'cost' ? `stopped by its limit of ${money(L.max_cost_usd)} per run` : `limit ${money(L.max_cost_usd)} per run`; out.costLevel = by === 'cost' ? 'bad' : ''; }
+  if (r.live) {
+    if (lim && used != null) {
+      const pct = used / lim * 100;
+      out.value = `${secondsText(used)} of its ${secondsText(lim)} limit`; out.bar = Math.min(100, Math.round(pct * 10) / 10);
+      out.level = pct >= 100 ? 'bad' : pct >= 80 ? 'warn' : '';
+    } else { out.value = `${secondsText(used)} so far`; out.small = lim ? '' : 'the limit of its run is not known'; }
+    out.small = [out.small, 'as the engine last saved it'].filter(Boolean).join('; ');
+    return out;
+  }
+  out.value = `worked ${secondsText(used)}`;
+  if (!lim) out.small = 'the limit of its run is not known';
+  else if (by === 'time') { out.small = `stopped by its limit of ${secondsText(lim)}`; out.level = 'bad'; }
+  else out.small = `limit ${secondsText(lim)}`;
+  return out;
+}
+// QUEUE-PURE-END
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const STATE = {running:['●','running'],accepted:['✓','accepted'],failed:['✗','failed'],repairing:['⟳','being repaired'],
   retrying:['⟳','retrying'],waiting:['…','waiting'],ready:['…','ready'],integrating:['⇄','integrating'],'waiting for human':['✋','waiting for human'],'waiting for coordinator':['…','waiting for the coordinator']};
 const slug = s => String(s == null ? '' : s).replace(/[^A-Za-z0-9]+/g, '-');
 let data = null, runsList = [], openNode = null, openWorker = {}, wdata = null, lastHTML = {};
-const roleColor = {coder:'#6cb0ff', reviewer:'#f0a35e', interface:'#5fd39a', reader:'#c6a6ff', script:'#7f8aa3', other:'#9aa3b5'};
+const roleColor = {coder:'var(--r-coder)', reviewer:'var(--r-reviewer)', interface:'var(--r-interface)', reader:'var(--r-reader)', script:'var(--r-script)', other:'var(--r-other)'};   // tokens of the palette
 const roleName = {coder:'coder', reviewer:'reviewer', interface:'interface model', reader:'reader', script:'script', other:'several roles'};
 function color(role){ return roleColor[role] || roleColor.other; }   // a worker is coloured by the role it played, never by its model
 function dur(s){ if (s==null||isNaN(s)) return '—'; s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60;
@@ -1477,7 +2111,7 @@ function setHTML(el, html, key){ if (lastHTML[key] === html) return false; lastH
   el.innerHTML = html;
   if (fk) { const b = [...el.querySelectorAll('button.copybtn')].find(x => x.dataset.copy + '|' + (x.dataset.tail || '') === fk); if (b) b.focus(); }
   return true; }
-async function getJSON(url){ const r = await fetch(url, {cache:'no-store'}); if (!r.ok) throw new Error(url+' '+r.status); return r.json(); }
+async function getJSON(url){ const r = await fetch(url, {cache:'no-store'}); if (!r.ok) { const e = new Error(url+' '+r.status); e.status = r.status; throw e; } return r.json(); }
 
 function renderSelector(){
   const sel = $('#sel');
@@ -1496,7 +2130,7 @@ function renderHeader(){
     let h = `<div class="msg">${esc(d.message||'')}</div>`;
     const r = d.results;
     if (r) {
-      h += `<div class="stat wide"><div class="k">from reports/${esc(r.task)}/results.jsonl</div><div class="v">${r.code_grader_passed?'grader passed':'grader failed'}${r.failed_checks&&r.failed_checks.length?' ('+esc(r.failed_checks.join(', '))+')':''}</div>
+      h += `<div class="stat wide"><div class="k">from results.jsonl of its report folder</div><div class="v">${r.code_grader_passed?'grader passed':'grader failed'}${r.failed_checks&&r.failed_checks.length?' ('+esc(r.failed_checks.join(', '))+')':''}</div>
         <div class="dim">${esc(r.workers)} workers · reviews ${esc((r.reviews||[]).join(' → '))} · ${r.wall_seconds!=null?dur(r.wall_seconds)+' wall':''} · ${esc(r.model_calls)} model calls</div></div>`;
     }
     setHTML($('#human'), '', 'human'); setHTML($('#cards'), h, 'cards'); setHTML($('#timeline'), '', 'tl'); setHTML($('#gradewrap'), '', 'grade');
@@ -1539,17 +2173,18 @@ function renderHeader(){
     const calls = res && res.by_model && res.by_model['worker:'+m];
     rows += `<tr><td><span class="chip" style="--c:${color(s.role)}">${esc(m)}</span></td><td class="n">${esc(roleName[s.role]||'')}</td><td class="n">${s.workers} workers</td><td class="n">${s.tool_calls} tool calls</td>` +
       (calls ? `<td class="n">${esc(calls[0])} model calls</td>` : d.reports ? `<td class="n faint">model calls n/a</td>` : '') +
-      (`<td class="n">${s.cost_unknown?(s.cost?'$'+esc(s.cost.toFixed(4))+' + ':'')+s.cost_unknown+' w/o price':'$'+esc(s.cost.toFixed(4))}</td>`) +
+      (`<td class="n">${s.cost_unknown?(s.cost?'at least $'+esc(s.cost.toFixed(4)):'not known')+' ('+s.cost_unknown+' w/o price)':'$'+esc(s.cost.toFixed(4))}</td>`) +
       (tk ? `<td class="n">${num(tk.fresh)} fresh</td><td class="n">${num(tk.cached)} cached</td><td class="n">${num(tk.output)} out</td>`
           : `<td class="n">${s.tokens_known?num(s.input)+' in':'—'}</td><td class="n">${s.tokens_known?num(s.cache_read)+' cached':''}</td><td class="n">${s.tokens_known?num(s.output)+' out':''}</td>`) + `</tr>`;
   }
   const calls = res ? `${res.model_calls} model calls in total (graded)` : d.reports ? 'model calls are not recorded until graded; tokens are of finished workers' : 'tokens are of finished workers';
   h += `<div class="stat wide"><div class="k">by model · ${esc(calls)}</div><table class="tok">${rows||'<tr><td class="faint">no workers yet</td></tr>'}</table></div>`;
-  if (res && res.cost_usd != null) h += `<div class="stat"><div class="k">cost${res.cost_partial?' (partial)':''}</div><div class="v">$${esc(res.cost_usd)}</div></div>`;
+  if (res && res.cost_usd != null && !(res.cost_partial && !res.cost_usd)) h += `<div class="stat"><div class="k">cost${res.cost_partial?' (partial)':''}</div><div class="v">${res.cost_partial?'at least ':''}$${esc(res.cost_usd)}</div></div>`;
+  else if (res && res.cost_partial) h += `<div class="stat"><div class="k">cost (partial)</div><div class="v">not known</div></div>`;
   const C = d.cost;
   if (C && (C.workers || C.reported_usd)) {
     const noTable = d.has_prices === false, none = C.usd == null;
-    const value = none ? (noTable ? 'no price table' : 'unknown') : '$' + esc(C.usd.toFixed(4));
+    const value = none ? (noTable ? 'not known (no price table)' : 'not known') : (C.partial ? 'at least ' : '') + '$' + esc(C.usd.toFixed(4));
     const onlyReported = C.workers > 0 && !C.workers_with_cost && C.reported_usd > 0;
     const why = onlyReported ? 'only what commands reported; the cost of the workers is unknown' : noTable ? (none ? 'put prices under [prices] in pangoloop.toml to see a cost' : 'as the runner reported it; no price table' + (C.partial ? ', and some workers reported none' : ''))
       : C.partial ? 'no price for ' + (C.models_without_price.length ? esc(C.models_without_price.join(', ')) : 'some workers (no token counts)') : 'every worker priced';
@@ -1608,7 +2243,7 @@ function drawEdges(){
     const a = pos[dep], b = pos[n.id]; if (!a || !b) continue;
     const mid = (a.r + b.l)/2;
     const waiting = n.state==='waiting'||n.state==='ready';
-    p += `<path d="M${a.r} ${a.y} C${mid} ${a.y} ${mid} ${b.y} ${b.l} ${b.y}" fill="none" stroke="${waiting?'#5a6479':'#8a96b0'}" stroke-width="1.6"${waiting?' stroke-dasharray="5 4"':''}/>`;
+    p += `<path d="M${a.r} ${a.y} C${mid} ${a.y} ${mid} ${b.y} ${b.l} ${b.y}" fill="none" style="stroke:var(${waiting?'--edge-wait':'--edge'})" stroke-width="1.6"${waiting?' stroke-dasharray="5 4"':''}/>`;
   }
   svg.innerHTML = p;
 }
@@ -1777,6 +2412,7 @@ function renderPanel(){
       const link = r.state === 'answered' && (data.rulings || []).some(x => x.id === r.name) ? ` <a href="#ruling-${esc(r.name)}" class="rulink" data-r="${esc(r.name)}">ruling</a>` : '';
       return `<div class="hreq"><div><b>request ${esc(r.k)}</b>${link} ${to}${r.worker ? ' <span class="dim">worker ' + esc(r.worker) + (r.worker_kind ? ' (' + esc(r.worker_kind) + ')' : '') + '</span>' : ''} <span class="${r.state==='answered'?'ok':'warn'}">${esc(r.state)}</span> <span class="dim">asked ${esc(clock(r.asked_at))}${r.answered_at?' · answered '+esc(clock(r.answered_at)):''}</span></div>`
         + (r.escalated_at ? `<div class="dim" style="font-size:12px">passed on to the person ${esc(clock(r.escalated_at))}${r.escalation_note ? ': ' + esc(r.escalation_note) : ''}</div>` : '')
+        + (r.state === 'retried' ? `<div class="dim" style="font-size:12px">retried by the ${esc(r.retry_by || 'coordinator')}${r.retried_at ? ' ' + esc(clock(r.retried_at)) : ''}: nothing was answered, and the node got a fresh worker${r.retry_note ? ' (' + esc(r.retry_note) + ')' : ''}</div>` : '')
         + `<div class="qwrap"><div class="pre">${esc(r.request)}</div>${copyBtn(r.name, false)}</div>` + (r.answer != null ? `<div class="dim" style="font-size:12px">answered by the ${esc(by)}</div><div class="pre">${esc(r.answer)}</div>` : '') + `</div>`;
     }).join('') + `</div>`;
   }
@@ -1788,7 +2424,7 @@ function renderPanel(){
   if (ws.length) {
     h += `<div class="tabs">` + ws.map(w=>`<button class="tab${w.tag===cur.tag?' on':''}" data-w="${esc(w.tag)}">${esc(w.tag)} · ${esc(w.status)}</button>`).join('') + `</div>`;
     const tools = Object.entries(cur.tools).sort((a,b)=>b[1]-a[1]);
-    h += `<div class="kv"><span>model <b>${esc(cur.model)}</b></span><span>events <b>${cur.events}</b></span><span>tool calls <b>${cur.tool_calls}</b></span><span>tool errors <b>${cur.tool_errors}</b></span><span>screenshots <b>${cur.shots}</b> <span class="dim">(${cur.shot_runs} shot.mjs runs)</span></span>` +
+    h += `<div class="kv"><span>model <b>${esc(cur.model)}</b></span><span>events <b>${cur.events}</b></span><span>tool calls <b>${cur.tool_calls}</b></span><span>tool errors <b>${cur.tool_errors}</b></span>` +
       `<span>${cur.status==='running'?'running '+dur(data.now-(cur.start||data.now)):'took '+dur((cur.end||0)-(cur.start||0))}</span>${cur.tokens?`<span>tokens in <b>${num(cur.tokens.input)}</b> cached <b>${num(cur.tokens.cache_read)}</b> out <b>${num(cur.tokens.output)}</b></span>`:''}${cur.cost_usd!=null?`<span>cost <b>$${esc(cur.cost_usd.toFixed(4))}</b></span>`:''}</div>`;
     h += `<div class="tools">${tools.map(([k,v])=>`<span>${esc(k)} ${v}</span>`).join('')||'<span class="dim">no tool calls yet</span>'}</div>`;
     h += `<div class="sect"><div class="l">What it is doing — last 40 events${cur.status==='running'?' (live)':''}</div><div id="tail"></div></div>`;
@@ -1823,7 +2459,8 @@ async function refreshWorker(){
   renderWorker();
 }
 function openIt(id){ openNode = id; wdata = null; delete lastHTML.pbody;
-  try { history.replaceState(null, '', location.pathname + location.search + (id ? '#node=' + encodeURIComponent(id) : '')); } catch(e){}
+  try { history.replaceState(null, '', qOn ? qNodeAddress(id) : location.pathname + location.search + (id ? '#node=' + encodeURIComponent(id) : '')); } catch(e){}
+  if (qOn) qRoute = parseRoute(location.hash);
   if (data && data.readable) { renderPanel(); renderGraph(); renderTimeline(); refreshWorker(); } }
 document.addEventListener('click', e => {
   const t = e.target;
@@ -1837,20 +2474,748 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && openNode) openIt(null);
   if ((e.key==='Enter'||e.key===' ') && e.target.classList && e.target.classList.contains('node')) { e.preventDefault(); openIt(e.target.dataset.id); } });
 
+let tickTimer = null, tickSeq = 0;
+function scheduleTick(ms){ clearTimeout(tickTimer); tickTimer = setTimeout(tick, ms); }
 async function tick(){
+  const seq = ++tickSeq, want = RUN;
+  if (document.hidden) return;   // not while the tab is hidden; it asks again once it is visible
+  if (qOn && !want) return;   // the queue view shows no run here (its overview): nothing to ask
   try {
-    const [runs, d] = await Promise.all([getJSON('/api/runs'), RUN ? getJSON('/api/run/' + encodeURIComponent(RUN)) : Promise.resolve(null)]);
-    runsList = runs.runs; data = d; $('#note').textContent = '';
-    renderSelector();
-    if (!d) { $('#sub').textContent = 'no run to show'; }
+    // with a queue the rail lists the runs, so the drop-down's list is not asked for; a run whose folder is gone answers 404
+    const [runs, d] = await Promise.all([qOn ? Promise.resolve(null) : getJSON('/api/runs'),
+      want ? getJSON('/api/run/' + encodeURIComponent(want)).catch(e => { if (qOn && e.status === 404) return {gone: true}; throw e; }) : Promise.resolve(null)]);
+    if (seq !== tickSeq) return;   // the run changed meanwhile; its own tick is under way
+    if (runs) { runsList = runs.runs; renderSelector(); }
+    if (!want && !qOn && runsList.length) { const first = runsList.find(r => r.started_known); if (first) { setRun(first.name); return; } }
+    $('#note').textContent = '';
+    showGone(want, !!(d && d.gone));
+    data = d && d.gone ? null : d;
+    if (d && d.gone) {}
+    else if (!d) { $('#sub').textContent = 'no run to show'; }
     else if (d.error) { $('#sub').textContent = d.error; }
     else if (renderHeader()) { renderHuman(); renderRulings(); renderGraph(); renderTimeline(); renderGrade(); renderPanel(); await refreshWorker();
       $('#note').textContent = 'View of the run folder, refreshed every 3 s; it writes only your answers to open requests of the nodes. Not recorded in the files: ' + (data.reports ? 'model calls (until graded), ' : '') + 'tokens of unfinished workers, the progress inside an acceptance round before it ends, and the final status of a node before result.json exists (inferred from the files).'; }
-  } catch (e) { $('#note').textContent = 'cannot reach the server: ' + e.message; }
-  setTimeout(tick, 3000);
+  } catch (e) { if (seq !== tickSeq) return; $('#note').textContent = 'cannot reach the server: ' + e.message; }
+  scheduleTick(3000);
 }
-const m = location.hash.match(/node=([^&]+)/); if (m) openNode = decodeURIComponent(m[1]);
 window.addEventListener('resize', () => { if (data && data.nodes) drawEdges(); });
+// ---------------- the queue view (only while GET /api/queue answers a document; the functions that touch no page are above)
+let QDOC = null, qOn = false, qRoute = parseRoute(location.hash), qTimer = null, qViewKey = null, qLastOk = null, qKeepFocus = false;
+const qCache = {}, qCopied = {};
+const qNarrow = matchMedia('(max-width:1023px)');
+function qAsOf(){ return QDOC ? epochOf(QDOC.as_of) : Date.now() / 1000; }
+function qNowMs(){ return Date.now(); }
+function qWhen(iso){ return momentText(iso, qNowMs()); }
+function qTask(id){ return QDOC && (QDOC.tasks || []).find(t => t.id === id); }
+function qTaskOfRun(name){ return QDOC && (QDOC.tasks || []).find(t => (t.runs || []).some(r => r.run === name)); }
+function qAsksOf(t){ return ((QDOC && QDOC.asks) || []).filter(a => (t.ask_ids || []).includes(a.id)); }
+function qLink(r){ return routeHash(r); }
+function qCode(text){ return qEsc(text).replace(/`([^`]+)`/g, '<code>$1</code>'); }
+// replaces a part of the page only when its HTML changed, keeping the focus (by data-fk) and the open folds (details[data-fk])
+function qPatch(el, html, key){
+  if (!el || qCache[key] === html) return;
+  qCache[key] = html;
+  const a = document.activeElement, holder = a && el.contains(a) ? a.closest('[data-fk]') : null, fk = holder ? holder.dataset.fk : null;
+  const opened = [...el.querySelectorAll('details[data-fk]')].filter(d => d.open).map(d => d.dataset.fk);
+  el.innerHTML = html;
+  for (const k of opened) { const d = el.querySelector(`details[data-fk="${CSS.escape(k)}"]`); if (d) d.open = true; }
+  if (fk) { let b = el.querySelector(`[data-fk="${CSS.escape(fk)}"]`); if (b && b.tagName === 'DETAILS') b = b.querySelector('summary'); if (b) b.focus({preventScroll: true}); }
+}
+
+// ---- marks and words
+const Q_GLYPH = {done: '✓', verified: '✓', merging: '⇄', running: '●', live: '●', waiting: '‖', sealing: '◐', reading: '◐', ready: '…', submitted: '…',
+  blocked: '‖', held: '‖', failed: '✗', cancelled: '–', returned: '–', ended: '–', asks: '!', note: '·', ov: '▦'};
+function qMark(kind, label){ return `<span class="qmk qmk-${slug(kind)}" role="img" aria-label="${qEsc(label)}" title="${qEsc(label)}">${Q_GLYPH[kind] || '?'}</span>`; }
+function qHasRequest(t){ return qAsksOf(t).some(a => a.kind === 'request'); }
+function qWordKind(t){ return t.state === 'verified' && t.outcome === 'missed' ? 'held' : t.state; }   // a verified experiment that missed needs a person's look: the mark and colour of a held task, not the green of a success
+function qMarkKind(t){ return qHasRequest(t) ? 'asks' : qWordKind(t); }
+function qRechecked(t){ return t.state === 'verified' && !!(t.rechecked && t.rechecked.length) && t.rechecked[t.rechecked.length - 1].result === 'passed'; }   // the final checks failed once and passed on the same result, by a ruling
+function qVerifiedBy(t){ return t.verified_by && t.first_run && t.verified_by !== t.first_run ? `verified by ${t.verified_by}; the first run ${t.first_run} ended not verified` : ''; }   // a result that a ruling's final run verified: both runs named, the first one as it ended
+function qWidened(t){ return (t.allowed_write || []).map(a => `write scope widened by ${a.by}: ${(a.paths || []).join(', ')} (${a.reason})`); }   // the rulings that widened the write scope (`queue rule --allow-write`)
+function qAcceptedMissed(t){ return t.accepted_missed ? `outcome missed; the whole result accepted by ${t.accepted_missed.by}: ${t.accepted_missed.reason}` : ''; }   // the owner's decision that the change goes in although the experiment missed
+function qStateWord(t){ return t.state === 'held' && t.held_from ? `held (was ${t.held_from})` : t.state === 'verified' && t.outcome === 'missed' ? (t.accepted_missed ? 'verified (missed, accepted)' : 'verified (missed)') : qRechecked(t) ? 'verified (rechecked)' : t.state; }   // a short word: the reason of `queue hold --reason` is a line of its own in the rail row
+function qMarkLabel(t){ return qHasRequest(t) ? t.state + ', a run asks' : qStateWord(t); }
+const Q_STAGE_WORD = {not_reached: 'not reached', live: 'live', done: 'done', failed: 'failed', waiting: 'waiting', asks: 'asks'};
+const Q_STAGE_GLYPH = {not_reached: '', live: '●', done: '✓', failed: '✗', waiting: '…', asks: '!'};
+function qStageWord(s){ return Q_STAGE_WORD[s] || s; }
+function qStrip(t){
+  const st = t.stages || {}, parts = Q_STAGES.map(([k, label]) => ({label, state: (st[k] || {}).state || 'not_reached'}));
+  return `<span class="qstrip" role="img" aria-label="${qEsc('stages: ' + parts.map(p => p.label + ' ' + qStageWord(p.state)).join(', '))}">` +
+    parts.map(p => `<span class="qst qst-${slug(p.state)}" title="${qEsc(p.label + ': ' + qStageWord(p.state))}">${Q_STAGE_GLYPH[p.state] || ''}</span>`).join('') + `</span>`;
+}
+function qInState(t){ const s = epochOf(t.since); return s == null ? 'not known' : secondsText(qAsOf() - s); }
+function qWaitLine(w){
+  const parts = [];
+  if (w.names.length) parts.push('waits for ' + (w.names.length > 3 ? w.names.slice(0, 3).join(', ') + ` and ${w.names.length - 3} more` : w.names.join(', ')));
+  return parts.concat(w.plain).join('; ');
+}
+function qQueueState(d){   // one word for the dispatcher, in colour
+  if (!(d.dispatcher && d.dispatcher.running)) return ['bad', '‖', 'not running'];
+  if (d.draining) return ['warn', '‖', 'draining'];
+  if (d.paused) return ['warn', '‖', 'paused'];
+  const held = (d.held_types || []).map(h => h.type);
+  if (held.length) return ['warn', '‖', 'working, ' + held.join(', ') + ' held'];
+  return ['ok', '●', 'working'];
+}
+// the places in use against the places of each kind, as the document gives them (it can say more in use than places)
+// the places in use against the places of each kind, as the document gives them (it can say more in use than places)
+function qPlaces(d){
+  const n = (x, one, many) => `${x} ${x === 1 ? one : many}`;
+  return `${d.running} of ${n(d.max_running, 'run', 'runs')}, ${d.sealing} of ${n(d.max_sealing, 'seal', 'seals')}, ${d.reading} of ${n(d.max_reading, 'reading', 'readings')} in use`;
+}
+function qBaseline(d){
+  const b = d.baseline, br = d.main_branch, tip = b && b.tip ? String(b.tip).slice(0, 7) : '';
+  if (!b) return ['faint', 'not known: no commands are named, or it could not be read'];
+  if (!b.passed) return ['warn', `not checked on the tip ${tip} of ${br}`];
+  return ['ok', `passed on the tip ${tip} of ${br} at ${qWhen(b.at)}` + (b.source === 'merge' ? `, checked by the merge${b.task ? ' of ' + b.task : ''}` : ', a full check')];
+}
+function qFaults(d){ return [d.main_branch_fault, d.merge_fault].filter(Boolean); }
+function qProject(d){ return String(d.project || 'queue').split('/').filter(Boolean).pop() || 'queue'; }
+
+// ---- the rail
+function qRailHeadHTML(){   // the queue's name, one state word, the open asks; nothing else
+  const d = QDOC, [cls, glyph, word] = qQueueState(d), asks = d.asks || [];
+  return `<div class="qproj">${qEsc(qProject(d))}</div>
+    <div class="qline"><b class="${cls}">${glyph} ${qEsc(word)}</b></div>
+    ${asks.length ? `<a class="qasklink" href="#/" data-fk="r:asks" data-asks>${qMark('asks', 'open asks')}${asks.length} open ask${asks.length > 1 ? 's' : ''}</a>` : ''}`;
+}
+function qRailRow(t){   // every task: its mark, id, state and time, the five stages, its title and what it waits for or asks
+  const asks = qAsksOf(t), w = waitSummary(t.waits_for), cur = qRoute.view === 'task' && qRoute.task === t.id;
+  let sub = `<span class="qti">${qEsc(t.title || '')}</span>`;
+  for (const a of asks) sub += `<span class="qaskl${a.kind === 'request' ? '' : ' qagent'}">${qMark(a.kind === 'request' ? 'asks' : 'failed', '')}${qEsc(a.kind === 'request' ? askTitle(a).toLowerCase() : askTitle(a))} · ${secondsText(a.waited_seconds)}</span>`;
+  if (t.state === 'held' && t.held_reason) sub += `<span class="qwhy qcut" title="${qEsc('held: ' + t.held_reason)}">${qEsc('held: ' + t.held_reason)}</span>`;   // one line, cut by CSS
+  if (!asks.length && (w.names.length || w.plain.length)) sub += `<span class="qwhy">${qEsc(qWaitLine(w))}</span>`;
+  return `<li data-s="${qEsc([t.id, t.title, t.state, asks.length ? 'asks' : ''].join(' ').toLowerCase())}"><a class="qrow" href="${qLink({view: 'task', task: t.id})}" data-fk="r:${qEsc(t.id)}"${cur ? ' aria-current="page"' : ''}>
+    ${qMark(qMarkKind(t), qMarkLabel(t))}<span class="qid" title="${qEsc(t.id)}">${qEsc(t.id)}</span>
+    <span class="qtime"><span class="qw-${slug(qWordKind(t))}">${qEsc(qStateWord(t))}</span> ${qInState(t)}${t.slot != null ? ` <span class="qslot">slot ${qEsc(t.slot)}</span>` : ''}</span>
+    ${qStrip(t)}<span class="qsub">${sub}</span></a></li>`;
+}
+// the folds of the rail: the person's choices per queue, kept in the browser; without storage they last as long as the page
+let qFolds = null, qFoldKey = null, qRevealed = [], qRevealTask = null, qRevealKey = null, qShowCur = false;
+function qFoldsNow(){
+  const k = 'pangoloop.rail.folds:' + String((QDOC && QDOC.project) || 'queue');
+  if (qFoldKey === k && qFolds) return qFolds;
+  qFoldKey = k; qFolds = {};
+  try { const v = JSON.parse(localStorage.getItem(k) || '{}'); if (v && typeof v === 'object' && !Array.isArray(v)) qFolds = v; } catch (e) { /* no storage: the defaults */ }
+  return qFolds;
+}
+function qFoldsKeep(){ try { localStorage.setItem(qFoldKey, JSON.stringify(qFolds)); } catch (e) { /* no storage: kept for this page only */ } }
+function qFilterText(){ return ($('#qfilter').value || '').trim().toLowerCase(); }
+function qHay(t){ return [t.id, t.title, t.state, qAsksOf(t).length ? 'asks' : ''].join(' '); }
+// the chosen task's group is opened for the view (not stored) when the task is chosen, or when it moves to another group
+function qRevealChosen(){
+  if (qRoute.view !== 'task') return;
+  const t = qTask(qRoute.task);
+  if (!t) return;
+  const k = railGroupOf(t);
+  if (qRevealTask === t.id && qRevealKey === k) return;
+  qRevealTask = t.id; qRevealKey = k; qShowCur = true;
+  qRevealed = railOpen(k, qFoldsNow(), false, []) ? [] : [k];
+}
+function qGroupHead(g, open, filtering){
+  const count = filtering ? `${g.shown.length} of ${g.tasks.length}` : String(g.tasks.length);
+  return `<h3 class="qgh"><button type="button" class="qgb" id="qgb-${g.key}" aria-expanded="${open}" aria-controls="qg-${g.key}" data-g="${g.key}" data-fk="g:${g.key}"${filtering ? ' aria-disabled="true" title="While the filter has text, every group with a match is open"' : ''}>
+    <span class="qgm" aria-hidden="true">${open ? '▾' : '▸'}</span>${qEsc(g.label)}<span class="qgn">${count}</span></button></h3>`;
+}
+function qRailHTML(){
+  const d = QDOC, plain = d.plain_runs || [], f = qFilterText(), stored = qFoldsNow();
+  const groups = railFiltered(railGroups(d.tasks || []), f, qHay);
+  const tasks = groups.map(g => {
+    const open = railOpen(g.key, stored, !!f, qRevealed);
+    return qGroupHead(g, open, !!f) + `<ul class="qlist" id="qg-${g.key}" aria-labelledby="qgb-${g.key}"${open ? '' : ' hidden'}>${open ? g.shown.map(qRailRow).join('') : ''}</ul>`;
+  }).join('');
+  const prun = plain.filter(p => !f || (p.name + ' ' + (p.live ? 'live' : (p.state || p.verdict || 'ended'))).toLowerCase().includes(f));
+  const prow = prun.map(p => {
+    const cur = qRoute.view === 'run' && qRoute.run === p.name, word = p.live ? 'live' : (p.state || p.verdict || 'ended');
+    return `<li><a class="qrow qplain" href="${qLink({view: 'run', run: p.name})}" data-fk="r:run:${qEsc(p.name)}"${cur ? ' aria-current="page"' : ''}>
+      ${qMark(p.live ? 'live' : p.verdict === 'verified' ? 'verified' : 'ended', word)}<span class="qid" title="${qEsc(p.name)}">${qEsc(p.name)}</span>
+      <span class="qtime"><span class="qw-${slug(word)}">${qEsc(word)}</span></span><span class="qsub">${p.started ? 'started ' + qEsc(qWhen(p.started)) : ''}</span></a></li>`;
+  }).join('');
+  const nothing = f && !groups.length && !prun.length;
+  return `<ul class="qlist"><li><a class="qrow qov" href="#/" data-fk="r:ov"${qRoute.view === 'overview' ? ' aria-current="page"' : ''}>${qMark('ov', '')}<span class="qid">Overview</span></a></li>
+      <li><a class="qrow qov" href="#/details" data-fk="r:det"${qRoute.view === 'details' ? ' aria-current="page"' : ''}>${qMark('ov', '')}<span class="qid">Details</span></a></li></ul>
+    <h2 class="qrsec" id="qtasks-h">Tasks of the queue · ${(d.tasks || []).length}</h2>
+    <div role="group" aria-labelledby="qtasks-h">${tasks}</div>
+    ${!f || prun.length ? `<h2 class="qrsec" id="qplain-h">Runs of no task · ${f ? prun.length + ' of ' + plain.length : plain.length}</h2>
+    ${plain.length ? `<ul class="qlist" aria-labelledby="qplain-h">${prow}</ul>` : '<p class="qnone">None.</p>'}` : ''}
+    ${nothing ? '<p class="qnone" id="qnomatch">Nothing matches the filter.</p>' : ''}
+    <div class="qlegend" aria-hidden="true"><span>stages: read, seal, run, hidden check, merge</span>
+      <span><i class="qst qst-done">✓</i>done</span><span><i class="qst qst-live">●</i>live</span><span><i class="qst qst-asks">!</i>asks</span>
+      <span><i class="qst qst-waiting">…</i>waiting</span><span><i class="qst qst-failed">✗</i>failed</span><span><i class="qst qst-not_reached"></i>not reached</span></div>`;
+}
+function qStripHTML(){   // beside an open node: per group its count (a button that folds it, as the rail's heading does), then its marks if open
+  const stored = qFoldsNow(), mark = t => {
+    const cur = qRoute.view === 'task' && qRoute.task === t.id, label = `${t.id}: ${qMarkLabel(t)}`;
+    return `<li><a class="qsm" href="${qLink({view: 'task', task: t.id})}" aria-label="${qEsc(label)}" title="${qEsc(label)}" data-fk="s:${qEsc(t.id)}"${cur ? ' aria-current="page"' : ''}>${qMark(qMarkKind(t), qMarkLabel(t))}</a></li>`;
+  };
+  const items = railGroups(QDOC.tasks || []).map(g => {
+    const open = railOpen(g.key, stored, false, qRevealed), label = `${g.label}: ${g.tasks.length} task${g.tasks.length > 1 ? 's' : ''}`;
+    return `<li><button type="button" class="qsg" aria-expanded="${open}" aria-label="${qEsc(label)}" title="${qEsc(label)}" data-g="${g.key}" data-fk="sg:${g.key}">${g.tasks.length}</button></li>` +
+      (open ? g.tasks.map(mark).join('') : '');
+  }).join('');
+  return `<ul aria-label="Tasks of the queue"><li><a class="qsm" href="#/" aria-label="Overview" title="Overview" data-fk="s:ov"${qRoute.view === 'overview' ? ' aria-current="page"' : ''}>${qMark('ov', 'Overview')}</a></li>${items}</ul>`;
+}
+// the rail and the strip drawn again (a refresh, the filter, a fold); the rail keeps where it was scrolled
+function qRailPatch(){
+  if (!QDOC) return;
+  qRevealChosen();
+  const rail = $('#qrail'), top = rail.scrollTop, strip = $('#qstrip'), stop = strip ? strip.scrollTop : 0;
+  qPatch($('#qrlist'), qRailHTML(), 'rlist');
+  qPatch($('#qstrip'), qStripHTML(), 'strip');
+  rail.scrollTop = top; if (strip) strip.scrollTop = stop;
+  if (qShowCur) { qShowCur = false; qRailShowCur(); }
+}
+function qRailShowCur(){   // the chosen item of the rail in sight, without moving the page
+  if (qNarrow.matches) return;
+  const cur = $('#qrlist [aria-current="page"]'), rail = $('#qrail');
+  if (cur) { const a = cur.getBoundingClientRect(), b = rail.getBoundingClientRect(); if (a.top < b.top || a.bottom > b.bottom) rail.scrollTop += a.top - b.top - b.height / 3; }
+}
+function qApplyFilter(){ qRailPatch(); }
+function qFoldClick(btn){
+  if (btn.getAttribute('aria-disabled') === 'true') return;
+  const key = btn.dataset.g, openNow = btn.getAttribute('aria-expanded') === 'true';
+  qFolds = railToggle(qFoldsNow(), key, openNow); qRevealed = qRevealed.filter(k => k !== key);
+  qFoldsKeep();
+  qRailPatch();
+}
+// ---- pieces shared by the overview and a task
+function qCmdHTML(c){
+  const done = qCopied[c] && qCopied[c] > Date.now();
+  return `<div class="qcmd"><code>${qEsc(c)}</code><button type="button" class="qcopy${done ? ' qdone' : ''}" data-cmd="${qEsc(c)}" data-fk="c:${qEsc(c)}">${done ? 'Copied' : 'Copy'}</button></div>`;
+}
+function qTaskLink(id){ return `<a href="${qLink({view: 'task', task: id})}" data-fk="l:${qEsc(id)}">${qEsc(id)}</a>`; }
+function qAskHTML(a){
+  const t = a.task ? qTask(a.task) : null, request = a.kind === 'request';
+  const cls = request ? (a.for === 'person' ? 'qask' : 'qask qcoord') : 'qask qagent';
+  const behind = t ? qChains().behind[t.id] : [];
+  const by = [a.node ? `node <span class="mono">${qEsc(a.node)}</span>` : '', a.run ? `run <span class="mono">${qEsc(a.run)}</span>` : ''].filter(Boolean).join(' of ');
+  const live = a.run_live === true ? ' The run is live and waits.' : a.run_live === false ? ' The run is not live.' : '';
+  return `<article class="${cls}" aria-labelledby="qa-${slug(a.id)}">
+    <div class="qah">${qMark(request ? 'asks' : 'failed', '')}<span class="qkind" id="qa-${slug(a.id)}">${qEsc(askTitle(a))}</span>
+      ${t ? `<span>${qTaskLink(t.id).replace('<a ', '<a class="qtid" ')} ${qEsc(t.title || '')}</span>` : '<span>the whole queue</span>'}
+      <span class="qwaited">waited <b>${secondsText(a.waited_seconds)}</b></span></div>
+    <div class="qwho">Asked of ${qEsc(askedOf(a))}${by ? ' by ' + by : ''} at ${qEsc(qWhen(a.asked_at))}.${live}</div>
+    <p class="qq">${qEsc(a.question)}</p>
+    ${askCommands(a).map(qCmdHTML).join('')}
+    ${request && t && a.run ? `<a class="qgo" href="${qLink({view: 'task', task: t.id, run: a.run})}" data-fk="g:${qEsc(a.id)}">Or answer it here, in the run view of ${qEsc(a.run)}</a>` : ''}
+    ${t && t.slot != null && ['running', 'waiting'].includes(t.state) ? `<p class="qheld">Its run keeps slot ${qEsc(t.slot)}.</p>` : ''}
+    ${behind.length ? `<details class="qheld" data-fk="h:${qEsc(a.id)}"><summary>It holds up ${behind.length} task${behind.length > 1 ? 's' : ''}</summary><p>${behind.map(qTaskLink).join(', ')}</p></details>` : ''}
+  </article>`;
+}
+let qChainMemo = null;
+function qChains(){ if (!qChainMemo || qChainMemo.doc !== QDOC) qChainMemo = {doc: QDOC, value: waitChains(QDOC.tasks || [])}; return qChainMemo.value; }
+// the details' list of the tasks that chains of waits end at: one line each, the most waiting behind first
+function qChainHTML(){
+  const s = chainSummary(QDOC.tasks || []);
+  if (!s.total) return '';
+  const word = id => { const t = qTask(id); if (!t) return 'not known'; const asks = qAsksOf(t); return asks.length ? (qHasRequest(t) ? 'waits for an answer' : 'waits for a judgement') : qStateWord(t); };
+  return `<h2>Where the waiting tasks wait</h2><ul class="qends">${s.ends.map(e => `<li>${qTaskLink(e.id)}: ${e.count} task${e.count > 1 ? 's wait' : ' waits'} behind it (${qEsc(word(e.id))})</li>`).join('')}</ul>`;
+}
+// ---- the overview: the one fact, five numbers, the questions, and the tasks in work as cards
+function qClock(ms){ const d = new Date(ms); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(x => String(x).padStart(2, '0')).join(':'); }
+function qSwitchHTML(view){
+  return `<nav class="qswitch" aria-label="Views of the queue"><a href="#/" data-fk="sw:ov"${view === 'overview' ? ' aria-current="page"' : ''}>Overview</a><a href="#/details" data-fk="sw:det"${view === 'details' ? ' aria-current="page"' : ''}>Details</a></nav>`;
+}
+function qQuietLine(d){   // the picture's quiet line: project, branch, the dispatcher's word, when it was read
+  const [cls, , word] = qQueueState(d);
+  return [`<span class="mono">${qEsc(qProject(d))}</span>`, `branch <span class="mono">${qEsc(d.main_branch || 'not known')}</span>`, `<span class="${cls}">${qEsc(word)}</span>`,
+    qLastOk ? `refreshed ${qClock(qLastOk)}, every 5 s` : `as of ${qEsc(qWhen(d.as_of))}`].join(' · ');
+}
+function qOvHeadHTML(){
+  const d = QDOC, c = queueCounts(d.tasks || [], d.asks || []), pct = x => c.total ? (x / c.total * 100).toFixed(2) : 0;
+  const seg = ['merged', 'failed', 'held', 'work'].map(k => c[k] ? `<i class="qp-${k}" style="width:${pct(c[k])}%"></i>` : '').join('');
+  const said = c.tiles.filter(([, , n]) => n).map(([, label, n]) => `${n} ${label}`).join(', ');
+  const bar = `<div class="qprog" role="img" aria-label="${qEsc(`${c.total} tasks: ${said}`)}">${seg}</div>`;
+  const tile = (n, label, cls) => `<div class="qtile${cls ? ' ' + cls : ''}"><b>${n}</b><span>${qEsc(label)}</span></div>`;
+  const tcls = {failed: c.failed ? 'qt-bad' : '', held: 'qt-held'};
+  const stopped = !(d.dispatcher && d.dispatcher.running);
+  return `<div class="qovtop"><h1 tabindex="-1" id="qh1">Queue: merged ${c.merged} of ${c.total} tasks</h1>${qSwitchHTML('overview')}</div>
+    <p class="qquietl">${qQuietLine(d)}</p>
+    ${stopped ? `<p class="qquietl">Start the dispatcher with <code>pangoloop queue serve</code>.</p>` : ''}${bar}
+    <div class="qtiles"><div class="qtset" role="group" aria-label="${qEsc(`The ${c.total} tasks`)}">${c.tiles.map(([k, label, n]) => tile(n, label, tcls[k] || '')).join('')}</div>${tile(c.questions, c.questions === 1 ? 'open question' : 'open questions', 'qt-q' + (c.questions ? ' qt-ask' : ''))}</div>`;
+}
+function qOvAsksHTML(){
+  const asks = QDOC.asks || [];
+  if (!asks.length) return `<p class="qquiet" id="qo-asks-h" tabindex="-1">No open questions.</p>`;
+  return `<h2 id="qo-asks-h" tabindex="-1">Open questions (${asks.length})</h2><div class="qasks">${asks.map(qAskHTML).join('')}</div>`;
+}
+function qOvNotesHTML(){   // on the overview only the faults of the queue, whole
+  return qFaults(QDOC).map(f => `<div class="qfault">${qCode(f)}</div>`).join('');
+}
+function qChipHTML(t){
+  const asks = qAsksOf(t), live = (t.runs || []).some(r => r.live);
+  const word = t.state === 'waiting' ? (live ? 'waits for an answer' : 'waiting') : t.state === 'sealing' ? 'writing hidden tests' : t.state === 'reading' ? 'being read' : qStateWord(t);
+  let h = `<span class="qchip qw-${slug(t.state === 'waiting' && live ? 'asks' : qWordKind(t))}">${qEsc(word)}</span>`;
+  for (const a of asks) h += `<span class="qchip qw-${a.kind === 'request' ? 'asks' : 'failed'}">${qEsc(a.kind === 'request' ? askTitle(a).toLowerCase() : 'needs a judgement')}</span>`;
+  return h;
+}
+function qCardHTML(t){
+  const last = (t.events || []).filter(e => e.state).slice(-1)[0] || t.last_event || {};
+  const runs = t.runs || [], run = runs.find(r => r.live) || runs.find(r => r.run === t.run) || runs[runs.length - 1];
+  const notLive = ['running', 'waiting', 'merging'].includes(t.state) && !runs.some(r => r.live);
+  return `<article class="qcard" aria-labelledby="qc-${slug(t.id)}"><div class="qct"><a class="qcid" id="qc-${slug(t.id)}" href="${qLink({view: 'task', task: t.id})}" data-fk="k:${qEsc(t.id)}">${qEsc(t.id)}</a>
+      <span class="qrev">r${qEsc(t.revision)}</span>${qChipHTML(t)}<span class="qage">${qInState(t)}</span></div>
+    <div class="qctitle">${qEsc(t.title || '')}</div>
+    <div class="qcwhy">${qCode(last.why || '')}${notLive ? ' · <span class="warn">its run is not live</span>' : ''}${run ? ` · <a href="${qLink({view: 'task', task: t.id, run: run.run})}" data-fk="kr:${qEsc(run.run)}">${qEsc(run.run)}</a>` : ''}</div></article>`;
+}
+function qOvGroupsHTML(){
+  const groups = overviewGroups(QDOC.tasks || []);
+  if (!groups.length) return `<p class="qquiet">Nothing is in work, and no task failed or is held.</p>`;
+  return groups.map(g => `<section class="qcgroup" aria-labelledby="qcg-${g.key}"><h2 id="qcg-${g.key}">${qEsc(g.label)} (${g.tasks.length})</h2>${g.tasks.map(qCardHTML).join('')}</section>`).join('');
+}
+const Q_OVERVIEW = `<div id="qo-head"></div><div id="qo-asks"></div><div id="qo-notes"></div><div id="qo-groups"></div>`;
+function qRenderOverview(){
+  qPatch($('#qo-head'), qOvHeadHTML(), 'o-head');
+  qPatch($('#qo-asks'), qOvAsksHTML(), 'o-asks');
+  qPatch($('#qo-notes'), qOvNotesHTML(), 'o-notes');
+  qPatch($('#qo-groups'), qOvGroupsHTML(), 'o-groups');
+  document.title = 'Queue · ' + qProject(QDOC);
+}
+
+// ---- the details of the queue: every task by what it needs, what works now, the last hour, the places, the totals
+function qMergeWord(m){ return m === 'auto' ? 'automatic' : m === 'off' ? 'off' : String(m || 'not known'); }
+function qDetailsHeadHTML(){   // one labelled fact per line
+  const d = QDOC, [bcls, btext] = qBaseline(d), [cls, , word] = qQueueState(d), run = d.dispatcher && d.dispatcher.running;
+  const row = (k, v) => `<dt>${k}</dt><dd>${v}</dd>`;
+  return `<div class="qovtop"><h1 tabindex="-1" id="qh1">Queue details</h1>${qSwitchHTML('details')}</div>
+    <p class="qquietl">${qQuietLine(d)}</p>
+    <dl class="qfactl">${row('Dispatcher', run ? `<span class="${cls}">${qEsc(word)}</span>, process ${qEsc(d.dispatcher.pid)}${d.dispatcher.started ? ', since ' + qEsc(qWhen(d.dispatcher.started)) : ''}` : `<span class="bad">not running</span>; start it with <code>pangoloop queue serve</code>`)}
+      ${row('Places', qEsc(qPlaces(d)))}${row('Merge', qEsc(qMergeWord(d.merge)))}${row('Baseline', `<span class="${bcls}">${qEsc(btext)}</span>`)}
+      ${(d.parked_slots || []).length ? row('Parked slots', `${d.parked_slots.length} slot${d.parked_slots.length > 1 ? 's keep' : ' keeps'} the trees of a run with no process in it: ${d.parked_slots.map(p => `<span class="mono">${qEsc(p.run || '')}</span>`).join(', ')}`) : ''}</dl>
+    ${qChainHTML()}`;
+}
+function qNowHTML(){
+  const rows = [];
+  for (const t of (QDOC.tasks || []).filter(t => Q_WORK.includes(t.state))) {
+    const live = (t.runs || []).find(r => r.live), asks = qAsksOf(t);
+    let what = `<span class="qw-${slug(qWordKind(t))}">${qEsc(qStateWord(t))}</span>`, d = '';
+    if (live) {
+      const nodes = (live.nodes || []).filter(n => n.state === 'running' || /^waiting for /.test(n.state));
+      const asking = live.open_requests > 0 || nodes.some(n => /^waiting for /.test(n.state));
+      what += asking ? ' · <span class="qw-asks"><b>a node waits for an answer</b></span>' : '';
+      d = `run ${qEsc(live.run)} is live` + (nodes.length ? ' · ' + nodes.map(n => `node ${qEsc(n.id)} ${qEsc(n.state)}`).join(', ') : '');
+    } else if (['running', 'waiting', 'merging'].includes(t.state)) d = '<span class="warn">its run is not live</span>' + (t.run ? ` (${qEsc(t.run)})` : '');
+    if (asks.length && !live) what += ' · <span class="qw-asks">' + qEsc(askTitle(asks[0]).toLowerCase()) + '</span>';
+    rows.push(`<a class="qnow" href="${qLink({view: 'task', task: t.id})}" data-fk="n:${qEsc(t.id)}">${qMark(qMarkKind(t), qMarkLabel(t))}
+      <span class="qwhat"><span class="qid">${qEsc(t.id)}</span>${what}<span class="qd">${d}</span></span>
+      <span class="qtm">${qInState(t)}<small>${t.slot != null ? 'slot ' + qEsc(t.slot) : ''}</small></span></a>`);
+  }
+  for (const p of (QDOC.plain_runs || []).filter(p => p.live))
+    rows.push(`<a class="qnow" href="${qLink({view: 'run', run: p.name})}" data-fk="n:run:${qEsc(p.name)}">${qMark('live', 'live')}
+      <span class="qwhat"><span class="qid">${qEsc(p.name)}</span><span class="qw-live">live</span><span class="qd">a run of no task; it takes no place of the queue</span></span>
+      <span class="qtm">${p.started ? 'since ' + qEsc(qWhen(p.started)) : ''}</span></a>`);
+  return `<h2>Working now</h2>${rows.join('') || '<p class="qnone" style="padding:6px 14px">Nothing works now.</p>'}`;
+}
+function qFeedRow(x){
+  const e = x.event, kind = e.state || 'note';
+  return `<li><span class="qt">${qEsc(qWhen(e.at))}</span>${qMark(kind, kind)}<span><a class="qid" href="${qLink({view: 'task', task: x.task})}" data-fk="f:${qEsc(x.task)}:${qEsc(e.at)}">${qEsc(x.task)}</a>
+    <span class="qw-${slug(kind)}">${qEsc(e.state || 'note by ' + (e.who || 'not known'))}</span><span class="qwy">${qCode(e.why || '')}</span></span></li>`;
+}
+function qFeedHTML(){
+  const items = feedItems(QDOC.tasks || [], QDOC.as_of), first = items.slice(0, 8), rest = items.slice(8);
+  const cut = epochOf(QDOC.as_of) - 3600;
+  return `<h2>The last hour · since ${qEsc(qWhen(new Date(cut * 1000).toISOString()))}</h2>` +
+    (items.length ? `<ol class="qfeed">${first.map(qFeedRow).join('')}</ol>` +
+      (rest.length ? `<details class="qmore" data-fk="feedmore"><summary>Show all ${items.length}</summary><ol class="qfeed">${rest.map(qFeedRow).join('')}</ol></details>` : '')
+      : '<p class="qnone" style="padding:6px 14px">Nothing changed in the last hour.</p>') +
+    `<p class="qnone" style="padding:4px 14px 6px">The dispatcher's notes are in each task's history.</p>`;
+}
+function qCellHTML(key, label, s){
+  s = s || {state: 'not_reached'};
+  const bits = [];
+  if (s.waited_seconds != null && s.waited_seconds >= 1) bits.push('waited ' + secondsText(s.waited_seconds));
+  if (s.attempts) bits.push(s.attempts + ' tries');
+  if (key === 'hidden' && s.failed_rounds) bits.push(s.failed_rounds + ' failed round' + (s.failed_rounds > 1 ? 's' : ''));
+  const v = s.seconds != null ? secondsText(s.seconds) : qStageWord(s.state);
+  const full = `${label}: ${qStageWord(s.state)}${s.seconds != null ? ', took ' + secondsText(s.seconds) : ''}${bits.length ? ', ' + bits.join(', ') : ''}`;
+  return `<span class="qcell${s.state === 'not_reached' ? ' qc-none' : ''}"><span class="sr">${qEsc(full)}</span><span class="qcap" aria-hidden="true">${qEsc(label)}</span>
+    <span class="qst qst-${slug(s.state)}" aria-hidden="true">${Q_STAGE_GLYPH[s.state] || ''}</span><span class="qv" aria-hidden="true">${qEsc(v)}${bits.length ? `<small>${qEsc(bits.join(' · '))}</small>` : ''}</span></span>`;
+}
+function qTableRow(t){
+  const asks = qAsksOf(t), w = waitSummary(t.waits_for), cost = costOfRuns(t.runs);
+  return `<li><a class="qtrow" href="${qLink({view: 'task', task: t.id})}" data-fk="t:${qEsc(t.id)}">${qMark(qMarkKind(t), qMarkLabel(t))}
+    <span class="qtt"><span class="qid">${qEsc(t.id)}</span><span class="qtitle">${qEsc(t.title || '')}</span>
+      ${asks.map(a => `<span class="qaskl${a.kind === 'request' ? '' : ' qagent'}">${qEsc(askTitle(a))}: above</span>`).join('')}
+      ${!asks.length && (w.names.length || w.plain.length) ? `<span class="qwhy">${qEsc(qWaitLine(w))}</span>` : ''}</span>
+    <span class="qsw"><span class="qw-${slug(qWordKind(t))}">${qEsc(qStateWord(t))}</span><span class="qsince">${qInState(t)}${t.attempt > 1 ? ' · attempt ' + qEsc(t.attempt) : ''}</span></span>
+    <span class="qcells">${Q_STAGES.map(([k, label]) => qCellHTML(k, label, (t.stages || {})[k])).join('')}</span>
+    <span class="qfoot"><span class="qtslot">${t.slot != null ? '<span class="qslotw">slot </span>' + qEsc(t.slot) : '<span class="faint">no slot</span>'}</span>
+      <span class="qtcost">${cost == null ? '<span class="faint">no run</span>' : qEsc(cost)}</span></span></a></li>`;
+}
+function qTableHTML(){
+  const head = `<div class="qthead" aria-hidden="true"><span></span><span>task</span><span>state · for</span>${Q_STAGES.map(s => `<span>${qEsc(s[1])}</span>`).join('')}<span style="text-align:center">slot</span><span style="text-align:right">cost</span></div>`;
+  return `<div class="qtable">${head}${groupTasks(QDOC.tasks || []).map(g => `<section class="qgroup qg-${g.key}" aria-labelledby="qg-${g.key}">
+    <h3 id="qg-${g.key}">${qEsc(g.label)} · ${g.tasks.length}</h3><ul class="qlist" style="padding:0">${g.tasks.map(qTableRow).join('')}</ul></section>`).join('')}</div>`;
+}
+function qBarClass(state){
+  if (state === 'live') return 'qb-live';
+  if (state === 'verified') return 'qb-verified';
+  if (state === 'done') return 'qb-done';
+  if (['not verified', 'aborted', 'stopped', 'failed'].includes(state)) return 'qb-bad';
+  return 'qb-other';
+}
+function qPlacesHTML(){
+  const spans = QDOC.timeline || [];
+  if (!spans.length) return `<div class="qquiet">No place of the queue has been used yet.</div>`;
+  const rows = laneRows(spans), now = qAsOf();
+  const starts = spans.map(s => epochOf(s.started)).filter(x => x != null);
+  const t0 = Math.min(...starts), span = Math.max(60, now - t0);
+  const pos = t => Math.max(0, Math.min(100, (t - t0) / span * 100));
+  const step = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800].find(x => span / x <= 7) || 604800;
+  let ticks = '';
+  for (let x = Math.ceil(t0 / step) * step; x <= now; x += step) ticks += `<span style="left:${pos(x).toFixed(3)}%">${qEsc(qWhen(new Date(x * 1000).toISOString()))}</span>`;
+  let prev = null;
+  const lanes = rows.map(r => {
+    const sep = prev !== null && prev !== r.lane; prev = r.lane;
+    const bars = r.items.map(s => {
+      const a = epochOf(s.started), b = s.ended ? epochOf(s.ended) : now, w = Math.max(0.3, pos(b) - pos(a));
+      const word = s.state === 'live' ? 'live' : s.state, failed = qBarClass(s.state) === 'qb-bad';
+      const what = `${s.run ? 'run ' + s.run + ' of ' : 'reading of '}${s.task}: ${word}, ${qWhen(s.started)} to ${s.ended ? qWhen(s.ended) : 'now'}`;
+      const href = qLink({view: 'task', task: s.task, run: s.run || null});
+      return `<a class="qbar ${qBarClass(s.state)}" href="${href}" style="left:${pos(a).toFixed(3)}%;width:${w.toFixed(3)}%" title="${qEsc(what)}" aria-label="${qEsc(what)}" data-fk="p:${qEsc((s.run || s.task) + ':' + s.started)}">${r.lane === 'read' ? '' : (failed ? '✗ ' : '') + qEsc(s.task)}</a>`;
+    }).join('');
+    const waits = r.waits.map(s => { const a = epochOf(s.started), b = s.ended ? epochOf(s.ended) : now;
+      return `<span class="qwait" style="left:${pos(a).toFixed(3)}%;width:${Math.max(0.3, pos(b) - pos(a)).toFixed(3)}%" title="${qEsc(`a request of ${s.run} waited for an answer, ${qWhen(s.started)} to ${s.ended ? qWhen(s.ended) : 'now'}`)}"></span>`; }).join('');
+    return `<div class="qlane${sep ? ' qsep' : ''}${r.lane === 'read' ? ' qthin' : ''}"><span class="qll">${qEsc(r.label)}</span><span class="qlt">${bars}${waits}</span></div>`;
+  }).join('');
+  return `<figure class="qtl" aria-label="${qEsc(`The places of the queue on one time axis, ${qWhen(new Date(t0 * 1000).toISOString())} to now`)}">
+    <div class="qaxis"><span></span><span class="qax">${ticks}</span></div>
+    <div class="qtlg">${lanes}<div class="qlane" style="position:absolute;inset:0;height:auto;pointer-events:none;align-items:stretch"><span></span><span style="position:relative"><span class="qnowline" style="left:100%"></span></span></div></div>
+    <figcaption class="qtlkey"><span><i class="qbar qb-verified" style="position:static"></i>verified</span><span><i class="qbar qb-live" style="position:static"></i>live</span>
+      <span><i class="qwait" style="position:static;height:10px"></i>waits for an answer</span><span><i class="qbar qb-bad" style="position:static"></i>✗ not verified or stopped</span>
+      <span><i class="qbar qb-done" style="position:static"></i>reading</span><span class="faint">The lanes are the places: ${QDOC.max_reading} reading, ${QDOC.max_sealing} sealing, ${QDOC.max_running} running, one merge at a time. Runs of no task take no place and are not drawn. The line at the right is now.</span></figcaption></figure>`;
+}
+function qTotalsHTML(){
+  const T = QDOC.totals || {}, by = T.tasks_by_state || {};
+  return `<div class="qtotals">
+    <div class="qstat qwide"><div class="qk">tasks by state · ${(QDOC.tasks || []).length}</div><div class="qvv" style="font-size:15px;line-height:1.8">${Object.entries(by).map(([k, v]) => `<span style="white-space:nowrap;margin-right:12px">${qMark(k, k)} <b>${qEsc(v)}</b> <span class="qw-${slug(k)}">${qEsc(k)}</span></span>`).join('')}</div></div>
+    <div class="qstat"><div class="qk">working time</div><div class="qvv">${secondsText(T.working_seconds)}</div><div class="qdd">read, seal, run and merge of every task</div></div>
+    <div class="qstat"><div class="qk">waited for answers</div><div class="qvv">${secondsText(T.waited_for_answers_seconds)}</div><div class="qdd">inside runs; not counted toward their limits</div></div>
+    <div class="qstat"><div class="qk">waited in the queue</div><div class="qvv">${secondsText(T.waited_in_queue_seconds)}</div><div class="qdd">submitted, blocked, ready${QDOC.merge === 'auto' ? ' and verified' : ''}, summed over the tasks</div></div>
+    <div class="qstat"><div class="qk">cost of the tasks' runs</div><div class="qvv">${T.cost_usd != null ? money(T.cost_usd) : qEsc(T.cost_text || 'not known')}</div></div></div>`;
+}
+const Q_DETAILS = `<div id="qd-head"></div>
+  <div class="qpair"><section class="qbox" id="qd-now"></section><section class="qbox" id="qd-feed"></section></div>
+  <h2>Every task, by what it needs</h2><div id="qd-table"></div><h2>Places, who ran when</h2><div id="qd-places"></div><h2>Totals</h2><div id="qd-totals"></div>`;
+function qRenderDetails(){
+  qPatch($('#qd-head'), qDetailsHeadHTML(), 'd-head');
+  qPatch($('#qd-now'), qNowHTML(), 'd-now');
+  qPatch($('#qd-feed'), qFeedHTML(), 'd-feed');
+  qPatch($('#qd-table'), qTableHTML(), 'd-table');
+  qPatch($('#qd-places'), qPlacesHTML(), 'd-places');
+  qPatch($('#qd-totals'), qTotalsHTML(), 'd-totals');
+  document.title = 'Details · Queue · ' + qProject(QDOC);
+}
+
+// ---- a task
+function qChosenRun(t){
+  const runs = t.runs || [];
+  if (qRoute.run && runs.some(r => r.run === qRoute.run)) return qRoute.run;
+  if (RUN && runs.some(r => r.run === RUN)) return RUN;   // a refresh keeps the run on show
+  const pick = runs.find(r => r.live) || [...runs].reverse().find(r => r.stage === 'run') || runs[runs.length - 1];
+  return pick ? pick.run : '';
+}
+function qTaskHeadHTML(t){
+  const last = (t.events || []).filter(e => e.state).slice(-1)[0] || t.last_event || {};
+  return `<div class="qthd"><div><div class="qidl">${qEsc(t.id)} · revision ${qEsc(t.revision)}${t.type ? ' · ' + qEsc(t.type) : ''}</div><h1 tabindex="-1" id="qh1">${qEsc(t.title || t.id)}</h1></div>
+    <div class="qbig">${qMark(qMarkKind(t), qMarkLabel(t))}<span class="qw-${slug(qWordKind(t))}">${qEsc(qStateWord(t))}</span><span class="dim" style="font-size:14px;font-weight:400">for ${qInState(t)}</span></div></div>
+    <div class="qinfo"><span class="dim">Since ${qEsc(qWhen(t.since))}:</span> ${qCode(last.why || '')}</div>`;
+}
+function qTaskCardsHTML(t){
+  const L = t.limit, cost = costOfRuns(t.runs), lr = limitReading(L, t.runs, t.stop);
+  const split = cost ? /^(.*?) \((.*)\)$/.exec(cost) : null, costValue = split ? split[1] : cost, costNote = split ? split[2] : '';
+  const meter = lr && lr.bar != null ? `<div class="qmeter${lr.level ? ' qm-' + lr.level : ''}" role="img" aria-label="${qEsc(lr.value)}"><i style="width:${lr.bar}%"></i></div>` : '';
+  const answered = (t.runs || []).map(r => r.waited_seconds), waited = answered.reduce((a, b) => a + (b || 0), 0);
+  const none = (t.runs || []).some(r => r.stage === 'run') ? 'the limit of its run is not known' : 'no task run yet';
+  return `<div class="qcards">
+    <div class="qstat qwide"><div class="qk">${L ? `time of its last task run, ${qEsc(L.run)}` : 'time'}</div>
+      <div class="qvv${lr && lr.level === 'bad' && !meter ? ' bad' : ''}">${lr ? qEsc(lr.value) : `<span class="faint">${none}</span>`}</div>${meter}
+      ${lr && lr.small ? `<div class="qdd${lr.level === 'bad' ? ' bad' : ''}">${qEsc(lr.small)}</div>` : ''}
+      ${answered.some(x => x != null) && waited >= 1 ? `<div class="qdd">its runs also waited ${secondsText(waited)} for answers, which no limit counts</div>` : ''}</div>
+    <div class="qstat"><div class="qk">cost of its runs</div><div class="qvv">${cost == null ? '<span class="faint">no run yet</span>' : qEsc(costValue)}</div>${costNote ? `<div class="qdd">${qEsc(costNote)}</div>` : ''}
+      ${lr && lr.cost ? `<div class="qdd${lr.costLevel ? ' ' + lr.costLevel : ''}">${qEsc(lr.cost)}</div>` : ''}</div>
+    <div class="qstat"><div class="qk">slot</div><div class="qvv">${t.slot != null ? 'slot ' + qEsc(t.slot) : '<span class="faint">no slot</span>'}</div>
+      <div class="qdd">${t.attempt != null ? 'attempt ' + qEsc(t.attempt) : 'no attempt yet'}</div>
+      ${t.result_branch ? `<div class="qdd">result ${qEsc(t.result_branch)}${t.result_commit ? ' at ' + qEsc(String(t.result_commit).slice(0, 10)) : ''}</div>` : ''}
+      ${qVerifiedBy(t) ? `<div class="qdd">${qEsc(qVerifiedBy(t))}</div>` : ''}
+      ${qAcceptedMissed(t) ? `<div class="qdd">${qEsc(qAcceptedMissed(t))}</div>` : ''}</div>
+    <div class="qstat qwide"><div class="qk">write scope</div><div class="qdd mono" style="color:var(--text)">${(t.write_scope || []).map(qEsc).join(', ') || 'nothing'}</div>
+      ${qWidened(t).map(line => `<div class="qdd">${qEsc(line)}</div>`).join('')}
+      <div class="qdd">depends on ${(t.depends_on || []).length ? t.depends_on.map(qTaskLink).join(', ') : 'nothing'}</div></div></div>`;
+}
+function qTaskStagesHTML(t){
+  return `<div class="qstages">${Q_STAGES.map(([k, label]) => { const s = (t.stages || {})[k] || {state: 'not_reached'};
+    const bits = [s.seconds != null ? 'took ' + secondsText(s.seconds) : '', s.waited_seconds != null && s.waited_seconds >= 1 ? 'waited ' + secondsText(s.waited_seconds) : '',
+      s.attempts ? s.attempts + ' tries' : '', k === 'hidden' && s.failed_rounds ? s.failed_rounds + ' failed round' + (s.failed_rounds > 1 ? 's' : '') : ''].filter(Boolean);
+    return `<div class="qsb qs-${slug(s.state)}"><div class="qh"><span class="qst qst-${slug(s.state)}" aria-hidden="true">${Q_STAGE_GLYPH[s.state] || ''}</span>${qEsc(label)}</div>
+      <div class="qvv${s.state === 'not_reached' ? ' faint' : ''}">${qEsc(qStageWord(s.state))}</div><div class="qdd">${qEsc(bits.join(' · ')) || '&nbsp;'}</div></div>`; }).join('')}</div>`;
+}
+function qTaskWaitsHTML(t){
+  let h = '';
+  if (t.stop && t.stop.length) h += `<h2>Why it stopped</h2><div class="qstop">${t.stop.map(s => `<p>${qCode(s)}</p>`).join('')}</div>`;
+  const reasons = t.waits_for || [], first = reasons.slice(0, 3), rest = reasons.slice(3);
+  const behind = qChains().behind[t.id] || [];
+  if (reasons.length || (t.blocks || []).length || behind.length) {
+    h += `<h2>What it waits for, and what waits for it</h2><div class="qwaits">`;
+    h += first.map(r => `<p class="qinfo qwarn">${qCode(r)}</p>`).join('');
+    if (rest.length) h += `<details class="qmore" style="padding:0" data-fk="w:more"><summary>Show all ${reasons.length} reasons</summary>${rest.map(r => `<p class="qinfo qwarn">${qCode(r)}</p>`).join('')}</details>`;
+    if (!reasons.length) h += `<p class="dim">It waits for nothing.</p>`;
+    if (behind.length) h += `<details class="qmore qbehind" data-fk="w:behind"><summary><b>${behind.length} task${behind.length > 1 ? 's wait' : ' waits'} behind this one</b></summary><p>${behind.map(qTaskLink).join(', ')}</p></details>`;
+    h += `</div>`;
+  }
+  return h;
+}
+// a run's word: live only when the document says so; with no verdict and no engine alive it is "not live, no verdict"
+function qRunWord(r){ return r.live ? 'live' : r.verdict ? r.verdict.replace(/_/g, ' ') : 'not live, no verdict'; }
+function qRunGlyph(r){ return r.live ? ['qw-live', '● '] : r.verdict === 'verified' ? ['ok', '✓ '] : r.verdict ? ['bad', '✗ '] : ['warn', '‖ ']; }
+function qTabsHTML(t, chosen){
+  const runs = t.runs || [], up = upcomingStages(t);
+  if (!runs.length && !up.length) return `<h2>Runs</h2><div class="qquiet">It has no run.</div>`;
+  const tabs = runs.map(r => {
+    const sel = r.run === chosen, word = qRunWord(r), asking = r.live && (r.open_requests > 0 || (r.nodes || []).some(n => /^waiting for /.test(n.state)));
+    const label = r.stage + (r.stage === 'run' && (r.attempt > 1 || runs.filter(x => x.stage === 'run').length > 1) ? ', attempt ' + r.attempt : '');
+    const [cls, glyph] = qRunGlyph(r);
+    return `<button type="button" role="tab" class="qtab" id="qtab-${slug(r.run)}" aria-selected="${sel}" tabindex="${sel ? 0 : -1}" data-run="${qEsc(r.run)}" data-fk="tab:${qEsc(r.run)}">${qEsc(label)}<span class="qvd ${cls}">${glyph}${qEsc(word)}${asking ? ', waits for an answer' : ''}</span><span class="qrn">${qEsc(r.run)}</span></button>`;
+  }).join('') + up.map(k => `<button type="button" role="tab" class="qtab" aria-selected="false" disabled tabindex="-1">${qEsc(k)}<span class="qvd">not yet</span><span class="qrn">no run yet</span></button>`).join('');
+  return `<h2>Runs · ${runs.length}</h2><div class="qtabs"><div role="tablist" aria-label="${qEsc('Runs of ' + t.id)}">${tabs}</div></div>` +
+    (runs.length ? '' : `<div class="qquiet" style="margin-top:10px">No run yet. Nothing runs for it until what it waits for is done.</div>`);
+}
+function qHistRow(e){
+  const kind = e.state || 'note', last = e.open ? `for ${secondsText(e.seconds)} now` : e.seconds != null ? secondsText(e.seconds) : '';
+  return `<li><span class="qt">${qEsc(qWhen(e.at))}</span>${qMark(kind, kind)}<span class="qw-${slug(kind)}">${qEsc(e.state || 'note')}</span><span class="qwy">${qCode(e.why || '')}</span><span class="qlast">${qEsc(last)}${e.who ? ' · ' + qEsc(e.who) : ''}</span></li>`;
+}
+function qHistHTML(t){
+  const ev = t.events || [], hidden = ev.filter(e => !eventShown(e)).length;
+  // newest last: the order of the events; the dispatcher's notes are folded behind "show all"
+  return `<h2>History · ${ev.length} events, newest last</h2>` +
+    (hidden ? `<details class="qmore" style="padding:0 0 8px" data-fk="h:all"><summary>Show all ${ev.length}, with the dispatcher's ${hidden} notes</summary><ol class="qhist">${ev.map(qHistRow).join('')}</ol></details>` : '') +
+    `<ol class="qhist" data-short>${ev.filter(eventShown).map(qHistRow).join('')}</ol>`;
+}
+const Q_TASK = `<div id="qt-head"></div><div id="qt-asks"></div><h2>Time and cost</h2><div id="qt-cards"></div><h2>Stages</h2><div id="qt-stages"></div>
+  <div id="qt-waits"></div><div id="qt-tabs"></div>`;
+function qRenderTask(t, chosen){
+  qPatch($('#qt-head'), qTaskHeadHTML(t), 't-head');
+  const asks = qAsksOf(t);
+  qPatch($('#qt-asks'), asks.length ? `<h2>Open questions (${asks.length})</h2><div class="qasks">${asks.map(qAskHTML).join('')}</div>` : '', 't-asks');
+  qPatch($('#qt-cards'), qTaskCardsHTML(t), 't-cards');
+  qPatch($('#qt-stages'), qTaskStagesHTML(t), 't-stages');
+  qPatch($('#qt-waits'), qTaskWaitsHTML(t), 't-waits');
+  qPatch($('#qt-tabs'), qTabsHTML(t, chosen), 't-tabs');
+  qPatch($('#qbottom'), qHistHTML(t), 't-hist');
+  const hist = $('#qbottom details[data-fk="h:all"]'), short = $('#qbottom ol[data-short]');
+  if (hist && short) short.hidden = hist.open;
+  const rv = $('#runview'), tab = chosen && document.getElementById('qtab-' + slug(chosen));
+  if (tab) { rv.setAttribute('role', 'tabpanel'); rv.setAttribute('aria-labelledby', tab.id); } else { rv.removeAttribute('role'); rv.removeAttribute('aria-labelledby'); }
+  if (!data) document.title = t.id + ' · Queue · ' + qProject(QDOC);
+}
+function qPlainHeadHTML(name){
+  const p = (QDOC.plain_runs || []).find(x => x.name === name);
+  return `<div class="qidl">a run of no task</div>` + (p ? `<div class="qfacts"><span>${qEsc(p.live ? 'live' : (p.state || p.verdict || 'ended'))}</span>${p.started ? `<span>started ${qEsc(qWhen(p.started))}</span>` : ''}</div>` : '');
+}
+
+// ---- a run whose folder is gone: its facts from the document
+function qRunFactsHTML(r){
+  return `<div class="qfactsl"><span><b>${qEsc(r.stage)}</b> run, attempt ${qEsc(r.attempt)}</span><span>${qEsc(qRunWord(r))}</span>
+    <span>started ${qEsc(qWhen(r.started))}${r.ended ? ', ended ' + qEsc(qWhen(r.ended)) : ''}</span>
+    <span>wall <b>${secondsText(r.wall_seconds)}</b> = working <b>${secondsText(r.working_seconds)}</b> + waited for answers <b>${secondsText(r.waited_seconds)}</b></span>
+    <span>slot ${r.slot != null ? qEsc(r.slot) : 'not known'}</span><span>cost <b>${qEsc(r.cost_text || 'not known')}</b></span>
+    ${r.hidden_seen != null ? `<span class="mono">hidden_seen <b>${qEsc(r.hidden_seen)}</b></span>` : ''}${r.tests_compile_base != null ? `<span class="mono">tests_compile_base <b>${qEsc(r.tests_compile_base)}</b></span>` : ''}</div>
+    ${(r.nodes || []).length ? `<table class="qnodes"><thead><tr><th>node</th><th>kind</th><th>role</th><th>state</th></tr></thead><tbody>${r.nodes.map(n => `<tr><td class="mono">${qEsc(n.id)}</td><td>${qEsc(n.kind)}</td><td>${qEsc(n.role || '')}</td><td class="${n.state === 'accepted' ? 'ok' : n.state === 'failed' ? 'bad' : 'dim'}">${qEsc(n.state)}</td></tr>`).join('')}</tbody></table>` : ''}`;
+}
+function showGone(name, on){
+  $('#rv').hidden = on;
+  const g = $('#rvgone');
+  g.hidden = !on;
+  if (!on) { if (g.innerHTML) g.innerHTML = ''; return; }
+  const t = qTaskOfRun(name), r = t && t.runs.find(x => x.run === name);
+  const html = `<h2>${qEsc(name)}</h2><div class="msg" style="padding:14px 16px">This run's folder was removed, so its graph, workers and requests cannot be shown.${r ? ' The facts below are from the queue’s record of runs.' : ''}</div>` + (r ? qRunFactsHTML(r) : '');
+  if (g.innerHTML !== html) g.innerHTML = html;
+}
+
+// ---- which run the run view shows
+function setRun(name, node){
+  name = name || '';
+  if (name === RUN) { if (node !== undefined && (node || null) !== openNode && data && data.readable) openIt(node || null); return; }
+  RUN = name; data = null; wdata = null; openNode = node || null; openWorker = {}; window.__scrolled = false;
+  for (const k of Object.keys(lastHTML)) delete lastHTML[k];
+  $('#title').textContent = name || 'Run'; $('#sub').textContent = name ? 'reading the run...' : '';
+  for (const s of ['#state', '#human', '#cards', '#rulings', '#cols', '#timeline', '#gradewrap', '#phead', '#pbody']) $(s).innerHTML = '';
+  $('#edges').innerHTML = ''; $('#note').textContent = '';
+  document.body.classList.remove('open');
+  showGone(name, false);
+  if (name) scheduleTick(0);
+}
+function qNodeAddress(id){
+  const r = Object.assign({}, qRoute, {node: id || null});
+  if (r.view === 'task' && !r.run && id) r.run = RUN;
+  if (r.view === 'overview' || r.view === 'details') r.node = null;
+  return location.pathname + routeHash(r);
+}
+
+// ---- drawing the whole queue view
+function qRender(){
+  if (!QDOC || !qOn) return;
+  qPatch($('#qrhead'), qRailHeadHTML(), 'rhead');
+  qRailPatch();
+  const n = (QDOC.asks || []).length;
+  qPatch($('#qbarasks'), n ? `<a class="qbaraskl" href="#/" data-fk="b:asks" data-asks>${qMark('asks', 'open asks')}${n} ask${n > 1 ? 's' : ''}</a>` : '', 'barasks');
+  $('#qmenulabel').textContent = `Tasks · ${(QDOC.tasks || []).length}`;
+  const r = qRoute, t = r.view === 'task' ? qTask(r.task) : null;
+  $('#qwhere').textContent = r.view === 'task' ? r.task : r.view === 'run' ? r.run : r.view === 'details' ? 'Details' : 'Overview';
+  const key = r.view === 'task' ? (t ? 'task:' + r.task : 'notask:' + r.task) : r.view === 'run' ? 'run:' + r.run : r.view === 'details' ? 'details' : 'overview';
+  if (key !== qViewKey) {
+    qViewKey = key;
+    for (const k of Object.keys(qCache)) if (!['rhead', 'rlist', 'strip', 'barasks'].includes(k)) delete qCache[k];
+    $('#qtop').innerHTML = key === 'overview' ? Q_OVERVIEW : key === 'details' ? Q_DETAILS : t ? Q_TASK : '';
+    $('#qbottom').innerHTML = '';
+  }
+  if (r.view === 'overview') { $('#runview').hidden = true; setRun(''); qRenderOverview(); return; }
+  if (r.view === 'details') { $('#runview').hidden = true; setRun(''); qRenderDetails(); return; }
+  if (r.view === 'task') {
+    if (!t) { qPatch($('#qtop'), `<h1 tabindex="-1" id="qh1">No task ${qEsc(r.task)}</h1><div class="qquiet" style="margin-top:12px">This queue has no task named so. <a href="#/">The overview</a> lists every task.</div>`, 'notask'); $('#runview').hidden = true; setRun(''); return; }
+    const chosen = qChosenRun(t);
+    $('#runview').hidden = !chosen;
+    setRun(chosen, chosen === RUN ? undefined : r.node);
+    qRenderTask(t, chosen);
+    return;
+  }
+  qPatch($('#qtop'), qPlainHeadHTML(r.run), 'plain');
+  $('#runview').hidden = false;
+  setRun(r.run, r.run === RUN ? undefined : r.node);
+}
+// a new address: the run of a task opens inside its task; the focus goes to the new heading unless a tab was chosen
+function qApplyRoute(focus){
+  let r = parseRoute(location.hash);
+  if (r.view === null) r = {view: 'overview', task: null, run: null, node: null};
+  if (r.view === 'run' && r.run && QDOC) { const t = qTaskOfRun(r.run); if (t) { r = {view: 'task', task: t.id, run: r.run, node: r.node}; history.replaceState(null, '', location.pathname + routeHash(r)); } }
+  const before = qRoute;
+  qRoute = r;
+  if (before.view !== r.view || before.task !== r.task || before.run !== r.run) { if (r.node) openNode = r.node; }
+  qRender();
+  if (qNarrow.matches) qDrawerClose(false);
+  else qRailShowCur();
+  if (focus && !qKeepFocus) { const h = $('#qh1') || $('#title'); if (h) { if (!h.hasAttribute('tabindex')) h.setAttribute('tabindex', '-1'); h.focus({preventScroll: true}); } window.scrollTo(0, 0); }
+  qKeepFocus = false;
+}
+function qTurnOn(){
+  if (qOn) return;
+  qOn = true;
+  document.body.classList.add('q');
+  qDrawerApply();
+}
+function qTurnOff(){
+  if (!qOn) return;
+  qOn = false; qViewKey = null;
+  document.body.classList.remove('q');
+  qDrawerClose(false); qDrawerApply();
+  $('#qtop').innerHTML = ''; $('#qbottom').innerHTML = ''; $('#runview').hidden = false;
+  $('#runview').removeAttribute('role'); $('#runview').removeAttribute('aria-labelledby');
+  for (const k of Object.keys(qCache)) delete qCache[k];
+  scheduleTick(0);
+}
+function qStale(message){
+  const el = $('#qstale');
+  document.body.classList.toggle('qold', !!message && !!QDOC);
+  const text = message ? `${message}. ${QDOC ? 'What you see is from ' + qWhen(QDOC.as_of) + ' and may be old.' : ''}` : '';
+  if (el.textContent !== text) el.textContent = text;
+}
+async function qTick(){
+  clearTimeout(qTimer);
+  if (document.hidden) return;   // not while the tab is hidden; once more when it shows
+  try {
+    let r;
+    try { r = await fetch('/api/queue', {cache: 'no-store'}); } catch (e) { throw new Error('The page server does not answer'); }
+    const j = await r.json().catch(() => ({error: 'its answer is not JSON'}));
+    if (!r.ok || j.error) throw new Error('The queue could not be read: ' + String(j.error || 'HTTP ' + r.status).replace(/[.\s]+$/, ''));
+    if (j.queue === null) { qStale(null); QDOC = null; qTurnOff(); }
+    else {
+      const first = !QDOC;
+      QDOC = j; qLastOk = Date.now(); qStale(null); qTurnOn();
+      if (first) qFirstRoute(); else qRender();
+    }
+  } catch (e) { qStale(e.message || String(e)); }
+  qTimer = setTimeout(qTick, 5000);
+}
+// the first document: the address decides; else a named run (an old address /?run=<name>, or `view <run>`); else the overview
+function qFirstRoute(){
+  let r = parseRoute(location.hash);
+  if (r.view === null) {
+    const named = START.named && RUN;
+    r = named ? {view: 'run', task: null, run: RUN, node: r.node} : {view: 'overview', task: null, run: null, node: null};
+    history.replaceState(null, '', '/' + routeHash(r));
+  }
+  qApplyRoute(false);
+}
+
+// ---- the drawer of the narrow screen (a popover that is also the rail: role dialog only while it is a drawer)
+function qDrawerOpenNow(){ const rail = $('#qrail'); return rail.hasAttribute('popover') && rail.matches(':popover-open'); }
+function qDrawerApply(){
+  const rail = $('#qrail');
+  if (qOn && qNarrow.matches) { rail.setAttribute('popover', 'manual'); rail.setAttribute('role', 'dialog'); rail.setAttribute('aria-label', 'Tasks and runs of the queue'); }
+  else { if (qDrawerOpenNow()) qDrawerClose(false); rail.removeAttribute('popover'); rail.removeAttribute('role'); rail.removeAttribute('aria-modal'); rail.setAttribute('aria-label', 'Queue and runs'); }
+}
+function qDrawerOpen(){
+  const rail = $('#qrail');
+  if (!rail.hasAttribute('popover')) return;
+  rail.showPopover(); rail.setAttribute('aria-modal', 'true');
+  document.querySelector('main').inert = true; $('#qbar').inert = true;
+  $('#qmenu').setAttribute('aria-expanded', 'true');
+  const cur = rail.querySelector('.qrbody [aria-current="page"]') || $('#qclose'); cur.focus();
+}
+function qDrawerClose(back){
+  if (!qDrawerOpenNow()) return;
+  $('#qrail').hidePopover(); $('#qrail').removeAttribute('aria-modal');
+  document.querySelector('main').inert = false; $('#qbar').inert = false;
+  $('#qmenu').setAttribute('aria-expanded', 'false');
+  if (back) $('#qmenu').focus();
+}
+
+// ---- events
+function qStart(){
+  if (START.queue) { qTurnOn(); $('#runview').hidden = !RUN; }
+  qNarrow.addEventListener('change', qDrawerApply);
+  $('#qmenu').addEventListener('click', qDrawerOpen);
+  $('#qclose').addEventListener('click', () => qDrawerClose(true));
+  $('#qfilter').addEventListener('input', qApplyFilter);
+  addEventListener('hashchange', () => { if (qOn) qApplyRoute(true); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && qDrawerOpenNow()) { e.stopImmediatePropagation(); qDrawerClose(true); }
+  }, true);
+  document.addEventListener('click', async e => {
+    const t = e.target;
+    const asks = t.closest && t.closest('[data-asks]');
+    if (asks) { e.preventDefault(); qDrawerClose(false); if (qRoute.view !== 'overview') location.hash = '#/'; setTimeout(() => { const h = $('#qo-asks-h'); if (h) { h.scrollIntoView(); h.focus({preventScroll: true}); } }, 0); return; }
+    const fold = t.closest && t.closest('button[data-g]');
+    if (fold) { qFoldClick(fold); return; }
+    const copy = t.closest && t.closest('button.qcopy');
+    if (copy) { const ok = await writeClip(copy.dataset.cmd); qCopied[copy.dataset.cmd] = ok ? Date.now() + 1500 : 0;
+      copy.textContent = ok ? 'Copied' : 'Select it'; copy.classList.toggle('qdone', ok); $('#copylive').textContent = ok ? 'Copied the command' : 'Could not copy; select the command';
+      setTimeout(() => { delete qCopied[copy.dataset.cmd]; copy.textContent = 'Copy'; copy.classList.remove('qdone'); }, 1500); return; }
+    const tab = t.closest && t.closest('.qtab[data-run]');
+    if (tab) { if (tab.getAttribute('aria-selected') !== 'true') { qKeepFocus = true; location.hash = routeHash({view: 'task', task: qRoute.task, run: tab.dataset.run}); } return; }
+    const link = t.closest && t.closest('#qrail a');
+    if (link && qNarrow.matches) qDrawerClose(false);
+  });
+  document.addEventListener('toggle', e => {
+    const d = e.target;
+    if (d && d.matches && d.matches('#qbottom details[data-fk="h:all"]')) { const s = $('#qbottom ol[data-short]'); if (s) s.hidden = d.open; }
+  }, true);
+  document.addEventListener('keydown', e => {   // the run tabs: arrows move the focus, Enter or Space chooses (it changes the address)
+    const tab = e.target.closest && e.target.closest('.qtab[data-run]');
+    if (!tab) return;
+    const tabs = [...tab.parentElement.querySelectorAll('.qtab[data-run]')], i = tabs.indexOf(tab);
+    const k = {ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1}[e.key];
+    if (k == null) return;
+    e.preventDefault();
+    const next = tabs[(k + tabs.length) % tabs.length];
+    tabs.forEach(x => x.tabIndex = x === next ? 0 : -1);
+    next.focus(); next.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { qTick(); scheduleTick(0); } });
+  qTick();
+}
+const m = location.hash.match(/^#node=([^&]+)/); if (m) openNode = decodeURIComponent(m[1]);
+qStart();
 tick();
 </script></body></html>
 '''

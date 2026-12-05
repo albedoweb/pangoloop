@@ -1,6 +1,6 @@
 """The cost of a run: a table of prices per model, a cost per worker, a total per run, and a limit.
 
-Added November 20, 2026 (TODO sections 10, 11 and 12). The prices come from the `[prices]` table of the configuration file,
+Added November 20, 2026. The prices come from the `[prices]` table of the configuration file,
 in dollars per million tokens, per model: `input`, `output`, `cache_read`, `cache_write` (all four are required, so that no
 kind of token is silently free). A model id may be given exactly or by a prefix: the longest key that is a prefix of the
 model id wins (`model-id-5` prices `model-id-5-5`; an exact id beats any prefix).
@@ -77,6 +77,21 @@ def parse_prices(table, where: str = '[prices]') -> dict[str, dict[str, float]]:
     return prices
 
 
+def missing_key_text(models) -> str:
+    """The exact entry each unpriced model needs in `[prices]`: the key is the model id as the runner reports it, else the model of
+    the route (a route written `model@provider` names `model`, without `@provider`); a prefix of it prices it too."""
+    entries = '; '.join(f'`"{model}" = {{ input = <usd>, output = <usd>, cache_read = <usd>, cache_write = <usd> }}`' for model in models)
+    return (f'add under `[prices]` in pangoloop.toml, in dollars per million tokens: {entries}. The key is the model id as the runner '
+            'reports it, or else the route\'s model without `@provider`; a prefix of it prices it too')
+
+
+def unpriced_route_models(cfg) -> list[str]:
+    """The models of the configuration's routes (and its default route) that `[prices]` has no key for, sorted; an exact key or a key
+    that is a prefix of the model counts as a price."""
+    models = {model for model, _provider in list(cfg.routes.values()) + [cfg.default_route]}
+    return sorted(model for model in models if find_price(cfg.prices, model) is None)
+
+
 def find_price(prices: dict, *models) -> tuple[str, dict] | None:
     """(the table's key, its price) for the first of `models` that has one: an exact key, else the longest key that is a
     prefix of the model id. None when no model has a price."""
@@ -140,7 +155,43 @@ def run_cost(records: list[dict], prices: dict, limit: float | None = None) -> d
             total += cost
             known += 1
     total += reported
-    return {'usd': round(total, 6) if known or reported_records or not counted else None, 'partial': bool(unknown),
+    # `usd` is a number only when something is known to have been spent or nothing has run: a run whose model sessions are
+    # all unpriced, with commands that reported 0 (or none), has no cost to show, and 0 would read as free (December 4, 2026)
+    nothing_known = bool(unknown) and not known and total <= 0
+    usd = round(total, 6) if (known or reported_records or not counted) and not nothing_known else None
+    return {'usd': usd, 'partial': bool(unknown),
             'models_without_price': sorted(unpriced), 'workers': counted, 'workers_with_cost': known,
             'workers_without_tokens': no_tokens, 'limit_usd': limit,
-            'reported_usd': round(reported, 6)}
+            'reported_usd': round(reported, 6), 'why_unknown': why_unknown(sorted(unpriced), no_tokens, unknown)}
+
+
+def why_unknown(unpriced, without_tokens: int = 0, unknown: int | None = None) -> str | None:
+    """Why a cost is not (wholly) known, in a few words, or None when it is: `no price for <model>[, <model>]` and/or `the runner
+    stated no tokens for N session(s)`."""
+    parts = []
+    if unpriced:
+        parts.append('no price for ' + ', '.join(unpriced))
+    if without_tokens:
+        parts.append(f'the runner stated no tokens for {without_tokens} session' + ('s' if without_tokens != 1 else ''))
+    if not parts and unknown:
+        parts.append(f'{unknown} model session' + ('s have' if unknown != 1 else ' has') + ' no cost')
+    return '; '.join(parts) or None
+
+
+def cost_text(cost: dict | None, sessions: int | None = None) -> str:
+    """A cost as a person reads it, by the rule that an unknown cost is never shown as a number: `not known (<why>)`; `at least $X
+    (<why>)` when part of it is known and part is not; `$X` when it is known; `$0.0000 (no model session ran)` when `sessions`
+    (the number of model sessions) is 0. `cost` is the object of the engine (`usd`, `partial`, `models_without_price`) or of
+    the report (`usd`, `partial`, `unpriced_models`)."""
+    cost = cost or {}
+    usd = cost.get('usd')
+    partial = bool(cost.get('partial'))
+    models = cost.get('models_without_price') or cost.get('unpriced_models') or []
+    why = cost.get('why_unknown') or why_unknown(list(models), 0, 1 if partial else None)
+    if usd is None:
+        return 'not known' + (f' ({why})' if why else '')
+    if partial:
+        return f'at least ${usd:.4f} (partial' + (f': {why}' if why else '') + ')'
+    if sessions == 0:
+        return f'${usd:.4f} (no model session ran)'
+    return f'${usd:.4f}'

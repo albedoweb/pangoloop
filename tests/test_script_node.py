@@ -1,4 +1,4 @@
-"""Step 2, part A: a node with `role: script` is done by the engine, not by a model: `delete` (with its refusals and
+"""A node with `role: script` is done by the engine, not by a model: `delete` (with its refusals and
 wildcards) and `run`, in the node's own copy or in the repository folder, recorded like a worker, shown by the viewer."""
 import glob
 import json
@@ -51,7 +51,7 @@ class BetweenBuildNodes(unittest.TestCase):
         self.assertEqual(seen['b'], ['a.txt', 'keep.txt', 'ran.txt'], 'b starts from the accepted work, cleaned')
         self.assertEqual(sorted(engine_stub.tree(repo)), ['a.txt', 'b.txt', 'keep.txt', 'ran.txt'])
         self.assertEqual(open(f'{repo}/ran.txt').read(), 'hi\n')
-        self.assertIn('sg/clean', helpers.vcs(repo, 'branch', '--list', 'sg/clean'))
+        self.assertIn('pangoloop/r/n/clean', helpers.vcs(repo, 'branch', '--list', 'pangoloop/r/n/clean'))
         self.assertIn('clean', helpers.vcs(repo, 'log', '--format=%s'))
         copies = {fact['node']: fact for fact in run.copies}
         self.assertTrue(copies['clean']['integrated'])

@@ -57,6 +57,25 @@ class Prices(unittest.TestCase):
             self.assertIn(text, str(stop.exception.code))
 
 
+class RouteKeys(unittest.TestCase):
+    def test_a_route_with_a_provider_is_priced_by_its_model_without_the_provider_and_the_hint_names_that_key(self):
+        model, provider = config.parse_route('default', 'acme-large@acme', 'hermes')
+        self.assertEqual((model, provider), ('acme-large', 'acme'))
+        prices = costs.parse_prices({'acme-large': {'input': 3, 'output': 15, 'cache_read': 0.3, 'cache_write': 3.75}})
+        self.assertEqual(costs.find_price(prices, None, model)[0], 'acme-large')
+        self.assertEqual(costs.find_price(prices, 'acme-large-20270101', model)[0], 'acme-large', 'the reported id is matched by its prefix')
+        text = costs.missing_key_text(['acme-small'])
+        self.assertIn('`"acme-small" = { input = <usd>, output = <usd>, cache_read = <usd>, cache_write = <usd> }`', text)
+        self.assertIn('without `@provider`', text)
+
+    def test_the_unpriced_route_models_are_the_route_models_with_no_key_or_prefix_key(self):
+        cfg = config.Config()
+        cfg.routes = {'review': ('acme-small', 'acme'), 'deep': ('acme-large', 'acme')}
+        cfg.default_route = ('acme-large', 'acme')
+        cfg.prices = {'acme-large': {'input': 1, 'output': 1, 'cache_read': 1, 'cache_write': 1}}
+        self.assertEqual(costs.unpriced_route_models(cfg), ['acme-small'])
+
+
 class Configuration(unittest.TestCase):
     def load(self, text='', **environ):
         home = support.temp_dir(self)

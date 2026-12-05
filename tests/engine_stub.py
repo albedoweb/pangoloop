@@ -15,10 +15,12 @@ _COUNTER = itertools.count(1)
 
 
 def engine(test, home: str, **env):
-    for key in [k for k in os.environ if k.startswith('SG_')] + ['PANGOLOOP_RUNNER', 'PANGOLOOP_RUNS']:
+    for key in [k for k in os.environ if k.startswith('SG_')] + ['PANGOLOOP_RUNNER', 'PANGOLOOP_RUNS', 'PANGOLOOP_ISOLATED',
+                                                                   'PANGOLOOP_ENFORCE_SCOPE']:
         os.environ.pop(key, None)
     os.environ.update(env)
-    test.addCleanup(lambda: [os.environ.pop(k, None) for k in [k for k in os.environ if k.startswith('SG_')]])
+    test.addCleanup(lambda: [os.environ.pop(k, None) for k in [k for k in os.environ if k.startswith('SG_')]
+                             + ['PANGOLOOP_ENFORCE_SCOPE']])
     spec = importlib.util.spec_from_file_location(f'graph_stub_{next(_COUNTER)}',
                                                   os.path.join(support.ROOT, 'pangoloop', 'graph.py'))
     sg = importlib.util.module_from_spec(spec)

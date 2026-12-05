@@ -74,10 +74,11 @@ class RoleFiles(unittest.TestCase):
         folder = os.path.join(support.ROOT, 'examples', 'roles')
         found = roles.load(folder)
         self.assertEqual(found.problems, {})
-        self.assertEqual(sorted(found), sorted(['coder', 'test-writer', 'interface-builder', 'researcher', 'reviewer',
-                                                'security-reviewer', 'simplicity-reviewer']))
-        for name in ('coder', 'test-writer', 'interface-builder', 'researcher'):
+        self.assertEqual(sorted(found), sorted(['coder', 'test-writer', 'hidden-test-writer', 'interface-builder', 'researcher',
+                                                'merger', 'reviewer', 'security-reviewer', 'simplicity-reviewer', 'reader']))
+        for name in ('coder', 'test-writer', 'hidden-test-writer', 'interface-builder', 'researcher', 'merger'):
             self.assertEqual(found[name].kinds, ('build',), name)
+        self.assertEqual(found['hidden-test-writer'].category, 'review')
         for name in ('reviewer', 'security-reviewer', 'simplicity-reviewer'):
             self.assertEqual(found[name].kinds, ('review',), name)
             self.assertEqual(found[name].category, 'review')
@@ -88,6 +89,8 @@ class RoleFiles(unittest.TestCase):
                 lines = handle.read().splitlines()
             self.assertTrue(10 <= len(lines) <= 22, f'{name}: {len(lines)} lines')
             self.assertTrue(role.description, name)
+            if name == 'reader':   # the readers' text (preflight.py): it asks nobody, it answers with a count and the faults
+                continue
             self.assertIn('NEEDS COORDINATOR:', role.prompt, name)
             self.assertIn('NEEDS HUMAN:', role.prompt, name)
             self.assertNotIn('pango' + 'lin', role.prompt.lower())
@@ -227,7 +230,7 @@ Repository: `{{REPO}}`, branch `{{BRANCH}}`.
 - kind: build
 - role: coder
 - depends_on: none
-- write_scope: x
+- write_scope: make.txt
 - TASK: do make
 - DELIVERABLE: d
 - SCOPE: s
@@ -272,7 +275,7 @@ x
         self.assertEqual(order, sorted(order))
         self.assertIn('wt/make', make.split('You are the coder in ')[1].split(' on ')[0],
                       '{{REPO}} is the folder the node works in: its own copy')
-        self.assertIn('on sg/make.', make, '{{BRANCH}} is the node\'s branch')
+        self.assertIn('on pangoloop/r1/n/make.', make, '{{BRANCH}} is the node\'s branch')
         self.assertNotIn('{{', make.split('TASK:')[0])
         self.assertNotIn('How to close your review', make, 'only a review gets the engine\'s review paragraph')
 
@@ -292,8 +295,9 @@ x
         old = next(call for call in calls if call['node'] == 'old')['prompt']
         self.assertNotIn('Your role', old)
         self.assertNotIn('How to close your review', old)
-        self.assertEqual(old.splitlines()[2], 'Your node is `old`: A review the old way. Do only this node.')
-        self.assertEqual(old.splitlines()[4], 'TASK: Review it again, ending with VERDICT.')
+        self.assertTrue(old.splitlines()[2].startswith('Your folder of work is '), 'the one line added after the first paragraph')
+        self.assertEqual(old.splitlines()[4], 'Your node is `old`: A review the old way. Do only this node.')
+        self.assertEqual(old.splitlines()[6], 'TASK: Review it again, ending with VERDICT.')
 
     def test_an_unknown_role_stops_before_anything_starts(self):
         done, calls, home = self.run_plan(self.PLAN, dict(coder=CODER))

@@ -1,4 +1,4 @@
-"""Step 4, part A: the `move` step, the `steps_file` field of a script node (with the `moves` format) and the dry form
+"""The `move` step, the `steps_file` field of a script node (with the `moves` format) and the dry form
 `python3 -m pangoloop steps check`."""
 import io
 import os

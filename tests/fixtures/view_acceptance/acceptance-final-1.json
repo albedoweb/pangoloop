@@ -49,7 +49,7 @@
     "seconds": 74
    },
    {
-    "command": "npx playwright test -c playwright.golden.config.ts",
+    "command": "npx playwright test -c playwright.visual.config.ts",
     "exit": 0,
     "seconds": 76
    }

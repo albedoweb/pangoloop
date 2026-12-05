@@ -46,7 +46,7 @@ class Command(unittest.TestCase):
         with open(prompt, 'w') as handle:
             handle.write('Before anything else read the plan.\n\nDo the node.')
         arguments = dict(session='sg-run-1a-01-a', model='model-s', provider='anthropic', prompt_file=prompt,
-                         toolsets='file,terminal,omh-lsp', max_turns='200')
+                         toolsets='file,terminal,extra-tools', max_turns='200')
         arguments.update(kwargs)
         return (runner or ClaudeCodeRunner()).command(**arguments)
 
@@ -74,7 +74,7 @@ class Command(unittest.TestCase):
         with open(os.path.join(case('4-denied'), 'command.json')) as handle:
             recorded = json.load(handle)
         command = ClaudeCodeRunner().command('s', 'model-h', 'anthropic', os.path.join(case('4-denied'), 'prompt.txt'),
-                                             'file,terminal,omh-lsp', 6)
+                                             'file,terminal,extra-tools', 6)
         self.assertEqual(command[3:], recorded[3:])
 
     def test_each_call_is_a_new_session_unless_asked_to_resume(self):
@@ -96,10 +96,10 @@ class Command(unittest.TestCase):
         self.assertEqual(self.value(self.build(model='model-o-5-5', provider=''), '--model'), 'model-o-5-5')
 
     def test_tool_sets_are_mapped(self):
-        self.assertEqual(tools_for('file,terminal,omh-lsp'), ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'])
-        self.assertEqual(tools_for('file,terminal,omh-lsp,vision'), ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'])
+        self.assertEqual(tools_for('file,terminal,extra-tools'), ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'])
+        self.assertEqual(tools_for('file,terminal,extra-tools,vision'), ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'])
         self.assertEqual(tools_for('file'), ['Read', 'Edit', 'Write', 'Glob', 'Grep'])
-        self.assertEqual(unmapped_toolsets('file,terminal,omh-lsp,vision,web'), ['omh-lsp', 'web'])
+        self.assertEqual(unmapped_toolsets('file,terminal,extra-tools,vision,web'), ['extra-tools', 'web'])
         command = self.build(toolsets='file')   # no terminal set: no shell at all
         self.assertEqual(self.value(command, '--tools'), 'Read,Edit,Write,Glob,Grep')
         self.assertNotIn('Bash', self.value(command, '--allowedTools'))

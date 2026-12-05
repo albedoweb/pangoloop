@@ -39,7 +39,7 @@ base = sh('git', 'rev-parse', 'HEAD').strip()
 
 def node(node_id: str, role: str, deps: str, verify: str = 'v') -> str:
     return (f'### {node_id}\n- label: {node_id}\n- category: {"review" if role == "review" else "deep"}\n- role: {role}\n'
-            f'- depends_on: {deps}\n- write_scope: x\n- TASK: do {node_id}\n- DELIVERABLE: d\n- SCOPE: s\n'
+            f'- depends_on: {deps}\n- write_scope: **\n- TASK: do {node_id}\n- DELIVERABLE: d\n- SCOPE: s\n'
             f'- VERIFY: {verify}\n- STOP WHEN: w\n')
 
 

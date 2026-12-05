@@ -39,7 +39,7 @@ subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-
 
 def node(node_id: str, category: str, role: str, deps: str) -> str:
     return (f'### {node_id}\n- label: {node_id}\n- category: {category}\n- role: {role}\n- depends_on: {deps}\n'
-            f'- write_scope: x\n- TASK: do {node_id} in {{{{REPO}}}}\n- DELIVERABLE: d\n- SCOPE: s\n- VERIFY: v\n'
+            f'- write_scope: **\n- TASK: do {node_id} in {{{{REPO}}}}\n- DELIVERABLE: d\n- SCOPE: s\n- VERIFY: v\n'
             f'- STOP WHEN: w\n')
 
 
@@ -98,10 +98,10 @@ assert old_by['deep1'] == new_by['deep1'] and old_by['rev'] == new_by['rev'], (o
 # the ui node differs from the old command only in the model and the tool sets
 diff = [(a, b) for a, b in zip(old_by['ui1'], new_by['ui1']) if a != b]
 assert diff == [('coder-model', 'ui-model-stub'),   # (the provider is the same for every category)
-                ('file,terminal,omh-lsp', 'file,terminal,omh-lsp,vision')], diff
+                ('file,terminal', 'file,terminal,vision')], diff
 tools = {c[c.index('-c') + 1].split('-')[-1]: c[c.index('-t') + 1] for c in new_commands}
-assert tools == {'ui1': 'file,terminal,omh-lsp,vision', 'deep1': 'file,terminal,omh-lsp',
-                 'rev': 'file,terminal,omh-lsp'}, tools
+assert tools == {'ui1': 'file,terminal,vision', 'deep1': 'file,terminal',
+                 'rev': 'file,terminal'}, tools
 # 2. switch off: the prompts are the backup's, byte for byte, and no scratch folder exists
 old_norm = {k: norm_text(v, old) for k, v in old_prompts.items()}
 new_norm = {k: norm_text(v, new) for k, v in new_prompts.items()}

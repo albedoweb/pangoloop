@@ -1,4 +1,4 @@
-"""Step 2, part B: two kinds of request. `NEEDS COORDINATOR:` and `NEEDS HUMAN:` both make a request file with a field
+"""Two kinds of request. `NEEDS COORDINATOR:` and `NEEDS HUMAN:` both make a request file with a field
 `for`; only a request for the person calls the person; `pangoloop requests` lists, waits (--for), answers (--by) and
 escalates; the viewer tells the two apart; a request nobody answers escalates by itself."""
 import contextlib

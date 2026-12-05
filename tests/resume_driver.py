@@ -12,6 +12,7 @@ reviewer: `pass`). Actions:
   sleep         touches $STUB_DIR/<node>.started and sleeps a minute (to be killed)
   delay:<s>     waits s seconds, then as ok
   ask           ends with a NEEDS HUMAN line (a request for the person)
+  ask-coordinator  ends with a NEEDS COORDINATOR line (a request for the coordinator)
   changes, pass the reviewer's verdicts
 """
 import json
@@ -51,6 +52,8 @@ class StubRun(graph.Run):
             time.sleep(60)
         elif action == 'ask':
             answer = 'NEEDS HUMAN: which one?'
+        elif action == 'ask-coordinator':
+            answer = 'NEEDS COORDINATOR: which one?'
         elif action == 'changes':
             answer = 'VERDICT: CHANGES REQUESTED\nFINDING 1: something'
         elif action == 'pass':

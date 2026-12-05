@@ -9,7 +9,7 @@ Two of them compare the engine with "a backup copy of the script before the chan
   - ui: the backup is made from the engine by removing the 'ui' route and its tool sets (what the script says the
     change added), so that its "old routes" assertions mean what they said.
 
-Known failure, recorded before the move (November 18, 2026, on the seed as it was): ui_stub_test.py step 3 (the
+Known failure, recorded before the move (November 18, 2026, on the seed as it was): the third case of ui_stub_test.py (the
 SG_NODE_SCRATCH switch on) fails at its `assert found, text` because the script expects the sentence "Your scratch
 folder is X, empty and yours alone; do not read or write any other folder outside the repository." and the engine
 writes "...; apart from what the plan allows, do not read or write any other folder outside the repository." The
@@ -38,7 +38,7 @@ def legacy_engine(directory: str) -> str:
     """The engine as it was before the 'ui' route: no ui route, no extra tool sets."""
     with open(GRAPH) as handle:
         source = handle.read()
-    # The routes and tool sets live in pangoloop/plan.py since step 2; the engine looks them up in its own namespace
+    # The routes and tool sets live in pangoloop/plan.py; the engine looks them up in its own namespace
     # at call time, so overriding the two names at the end of the file gives the old engine.
     assert 'from pangoloop.plan import' in source and 'ROUTES' in source, 'the engine text changed: update legacy_engine'
     path = os.path.join(directory, 'legacy_graph.py')

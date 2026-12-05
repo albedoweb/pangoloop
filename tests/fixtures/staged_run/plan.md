@@ -1,55 +1,55 @@
-# Plan: task T2, cut p1
+# Plan: task calc-1, cut a
 
-An invented plan with the shape of a real one: one folder of a run holds this file and a `human/` folder of requests.
+An invented plan: one folder of a run holds this file and a `human/` folder of requests.
 
 ## Nodes
 
-### styles
-- label: Styles
+### parser
+- label: Parser
 - category: default
 - role: build
 - depends_on: none
-- write_scope: src/styles
-- TASK: split the stylesheet.
+- write_scope: src/parser
+- TASK: split the parser module.
 - DELIVERABLE: two files.
-- SCOPE: src/styles only.
-- VERIFY: npm run build
-- STOP WHEN: the build passes.
+- SCOPE: src/parser only.
+- VERIFY: python3 -m unittest
+- STOP WHEN: the tests pass.
 
 ### fixture
 - label: Fixture
 - category: default
 - role: build
-- depends_on: styles
+- depends_on: parser
 - write_scope: tests
-- TASK: make the sample data a fixture.
+- TASK: make the sample expressions a fixture.
 - DELIVERABLE: one file.
 - SCOPE: tests only.
-- VERIFY: npm test
+- VERIFY: python3 -m unittest
 - STOP WHEN: the tests pass.
 
-### play
-- label: Play
+### memory
+- label: Memory
 - category: default
 - role: build
 - depends_on: fixture
-- write_scope: src/play
-- TASK: name the default level.
+- write_scope: src/memory
+- TASK: name the default memory slot.
 - DELIVERABLE: a change.
-- SCOPE: src/play only.
-- VERIFY: npm test
+- SCOPE: src/memory only.
+- VERIFY: python3 -m unittest
 - STOP WHEN: the tests pass.
 
 ### exports
 - label: Exports
 - category: default
 - role: build
-- depends_on: play
+- depends_on: memory
 - write_scope: src
 - TASK: remove unused exports.
 - DELIVERABLE: a change.
 - SCOPE: src only.
-- VERIFY: npm run lint
+- VERIFY: python3 -m pyflakes src
 - STOP WHEN: lint passes.
 
 ### acceptance
@@ -90,4 +90,4 @@ An invented plan with the shape of a real one: one folder of a run holds this fi
 
 ## Task statement
 
-An invented task: tidy a small web project in four parts.
+An invented task: tidy a small calculator in four parts.

@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import unittest
+from unittest import mock
 
 import project_helpers as h
 import support
@@ -27,6 +28,25 @@ def run_plan(test, plan_path: str, **extra):
     return folder, env, line, data
 
 
+SHARED: dict = {}
+
+
+def demo_run():
+    """(folder, env, the page's address, the run's data) of the demo plan run once with the stand-in, for every test of this file that
+    only reads it. If the run fails, each test fails with what it printed."""
+    if 'demo' not in SHARED:
+        hold = unittest.TestCase()
+        hold.addCleanup = unittest.addModuleCleanup   # the folder and the page live until the module is done
+        try:
+            SHARED['demo'] = run_plan(hold, DEMO_PLAN)
+        except BaseException as error:   # an assertion of run_plan carries the engine's output
+            SHARED['demo'] = error
+    shown = SHARED['demo']
+    if isinstance(shown, BaseException):
+        raise AssertionError(f'the shared run of the demo plan failed: {type(shown).__name__}: {shown}')
+    return shown
+
+
 class Colours(unittest.TestCase):
     def test_the_class_of_a_worker_is_the_part_it_played(self):
         for category, kind, expected in (('default', 'build', 'coder'), ('simple-work', 'build', 'coder'), ('mine', 'baseline', 'coder'),
@@ -37,7 +57,7 @@ class Colours(unittest.TestCase):
         self.assertNotIn('other', {view.route_role(c, k) for c in ('a', 'b', 'simple-work') for k in ('build', 'baseline', None)})
 
     def test_a_run_of_the_demo_plan_reads_coder_test_writer_script_reviewer(self):
-        _, _, line, data = run_plan(self, DEMO_PLAN)
+        _, _, line, data = demo_run()
         workers = {w['node']: w for w in data['workers']}
         self.assertEqual([(workers[n]['role'], workers[n]['role_label']) for n in ('parser', 'tests', 'check', 'review')],
                          [('coder', 'coder'), ('coder', 'test-writer'), ('script', 'script'), ('reviewer', 'reviewer')])
@@ -54,7 +74,7 @@ class Colours(unittest.TestCase):
         self.assertNotIn('other', {w['role'] for w in data['workers']})
 
     def test_the_legend_is_made_of_role_names(self):
-        _, _, line, _ = run_plan(self, DEMO_PLAN)
+        _, _, line, _ = demo_run()
         page = h.fetch(line)[1]
         self.assertIn('rname:w.role_label', page)
         self.assertIn('roles.map(([label, r])', page)
@@ -62,7 +82,7 @@ class Colours(unittest.TestCase):
 
 class NoLeftovers(unittest.TestCase):
     def test_no_task_line_and_no_grader_words_in_a_plain_run(self):
-        _, _, line, data = run_plan(self, DEMO_PLAN)
+        _, _, line, data = demo_run()
         self.assertIsNone(data['task'])
         self.assertIs(data['reports'], False)
         page = h.fetch(line)[1]
@@ -79,31 +99,49 @@ class NoLeftovers(unittest.TestCase):
         self.assertEqual(data['review_verdicts'], ['PASS'])
 
     def test_with_a_reports_folder_the_page_says_so(self):
-        folder = support.temp_dir(self)
-        old = view.REPORTS
-        view.REPORTS = folder
-        self.addCleanup(setattr, view, 'REPORTS', old)
-        _, _, _, data = run_plan(self, DEMO_PLAN, RUN_VIEW_REPORTS=folder)
+        # `reports` is the page's own setting (RUN_VIEW_REPORTS), not something the run records: the shared run is read again by
+        # the function that builds the page's data, with a reports folder set; no second run is needed for that.
+        folder, _, _, _ = demo_run()
+        with mock.patch.object(view, 'RUNS', os.path.join(folder, '.pangoloop', 'runs')), \
+                mock.patch.object(view, 'REPORTS', support.temp_dir(self)):
+            data = view.build_run('r1')
         self.assertIs(data['reports'], True)
+
+
+def data_models(h, line, data):
+    """The by-model rows of the run, as the page's script receives them."""
+    return list(data['by_model'].values())
 
 
 class Cost(unittest.TestCase):
     def test_a_stand_in_has_no_cost_and_the_page_says_no_price_table(self):
-        _, _, line, data = run_plan(self, DEMO_PLAN)
+        _, _, line, data = demo_run()
         self.assertIsNone(data['cost']['usd'])
         self.assertIs(data['has_prices'], False)
         page = h.fetch(line)[1]
-        self.assertIn("noTable ? 'no price table' : 'unknown'", page)
+        self.assertIn("noTable ? 'not known (no price table)' : 'not known'", page)
+        self.assertNotIn("'unknown')", page)
+        # the numbers the page prints come from JSON where an unknown cost is null: it never reaches `toFixed` or a "$" as a zero
+        self.assertTrue(all(slot['cost'] == 0 and slot['cost_unknown'] > 0 for slot in data_models(h, line, data)))
+        self.assertIn("s.cost_unknown?(s.cost?'at least $'", page)
+        self.assertIn("'not known')+' ('+s.cost_unknown+' w/o price)'", page)
+        self.assertIn("(C.partial ? 'at least ' : '') + '$' + esc(C.usd.toFixed(4))", page)
+        self.assertIn("res.cost_partial?'at least ':''", page)
+        self.assertNotIn("+ ' + ':'')+s.cost_unknown", page)
 
     def test_with_prices_in_the_configuration_the_page_knows_it(self):
-        folder, env = h.make_project(self)
-        with open(os.path.join(folder, 'pangoloop.toml'), 'a') as handle:
-            handle.write('\n[prices]\n"small-model" = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }\n')
-        shutil.copy(DEMO_PLAN, os.path.join(folder, '.pangoloop', 'plans', 'p.md'))
-        env = dict(env, STUB_NO_COST='1')
-        self.assertEqual(h.pangoloop('run', 'p', '--name', 'r1', cwd=folder, env=env, timeout=180).returncode, 0)
-        process, line = start_view(self, folder, env)
-        data = json.loads(h.fetch(line + 'api/run/r1')[1])
+        # `has_prices` is read from the configuration when the page's data is built: the shared run, read with a configuration that
+        # has a price table (the project's own file and a [prices] table), needs no second run. What the engine does with prices is
+        # test_cost's.
+        folder, _, _, _ = demo_run()
+        config_file = os.path.join(support.temp_dir(self), 'pangoloop.toml')
+        with open(os.path.join(folder, 'pangoloop.toml')) as handle:
+            text = handle.read()
+        with open(config_file, 'w') as handle:
+            handle.write(text + '\n[prices]\n"small-model" = { input = 1.0, output = 5.0, cache_read = 0.1, cache_write = 1.25 }\n')
+        with mock.patch.object(view, 'RUNS', os.path.join(folder, '.pangoloop', 'runs')), \
+                mock.patch.dict(os.environ, {'PANGOLOOP_CONFIG': config_file}):
+            data = view.build_run('r1')
         self.assertIs(data['has_prices'], True)
 
 
@@ -124,6 +162,7 @@ class Stub(unittest.TestCase):
 
 def setUpModule():
     support.quiet_resource_warnings()
+    unittest.addModuleCleanup(SHARED.clear)
 
 
 if __name__ == '__main__':

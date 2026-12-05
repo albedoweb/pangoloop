@@ -1,7 +1,7 @@
 ---
 name: pangoloop
 description: Run a piece of coding work as a graph of coding-agent nodes with the `pangoloop` command: parts that run side by side in their own git worktrees, scripted checks, an independent review by another model, and a local web page of the run. Use it when the user asks for a piece of work to be done by a team or graph of agents, in parallel parts, with checks and a review, or says "pangoloop". Do not use it for a change of one file, a question, or an exploration; do those directly.
-version: 0.1.0
+version: 0.3.17
 license: MIT
 ---
 
@@ -29,9 +29,10 @@ and enough size that an independent review earns its price.
 they have run one or told you to: `pipx install "git+https://github.com/albedoweb/pangoloop.git"`, or, in a virtual environment,
 `python3 -m venv .venv && .venv/bin/pip install "git+https://github.com/albedoweb/pangoloop.git"` (then use `.venv/bin/pangoloop`).
 Python 3.11 or newer and `git` are needed. Then check that the folder is a git repository with at least one commit (`git log -1`)
-and look at `git status --short`. A run integrates and commits in the working folder, so **ask the user to commit or stash their own
-changes to tracked files first**: they would be mixed into the run's change. Untracked files are carried through and left as they
-were. Tell them this plainly; do not touch their changes yourself.
+and look at `git status --short`. A run works in a workspace of its own, made from the last commit (HEAD), so the user's
+uncommitted and untracked files are not in it and are never changed. Landing the result is refused when it would touch a file the
+user has changed, so **ask the user to commit or stash their own changes to files the work will touch** before the run. Tell them
+this plainly; do not touch their changes yourself.
 
 **2. The models, once.** If the project has no `pangoloop.toml`, ask the user in one message:
 - which runner they use (Claude Code or Hermes);
@@ -48,7 +49,7 @@ its own models, and `--reader` replaces the preset's readers (without it they st
 `pangoloop.toml` by hand to fix a model means a flag was missed. Read `pangoloop config` afterwards: no route or reader may hold a
 model they did not choose (a preset may route a category of its own, such as `simple-work`; set it with `--route` too). A cap goes in
 `pangoloop.toml` under `[limits]` as `max_cost_usd = <n>`; it stops new workers once the known cost passes it and counts only models
-that have a price (`references/commands.md`). Commit `pangoloop.toml`, `.gitignore`, `.pangoloop/plans` and `.pangoloop/roles`.
+that have a price (`references/commands.md`). Commit `pangoloop.toml`, `.gitignore`, `.pangoloop/plans` and `.pangoloop/roles` (the run starts from the last commit, and a file that git does not ignore and that a check writes counts as a change).
 If `pangoloop.toml` already exists, show the routes in two lines (from `pangoloop config`) and do not ask again unless they want a change.
 
 **3. Understand the work.** Read the user's request and the repository: how tests, build and lint run, the layout, the conventions.
@@ -91,14 +92,19 @@ suggest forwarding it.
 `for: coordinator` you answer yourself from the plan's statement and the repository with `pangoloop requests answer`: answer the
 question that was asked, say which rule you ruled on, never widen the work. The answer becomes a ruling that every later node reads.
 A request `for: person` goes to the user in the node's own words, unchanged, with what you would answer; you never do yourself what
-a node said only a person may do. If a node cannot be helped, say so and offer to stop. Do not edit the repository while a run is
-going: the engine commits the folder as it stands.
+a node said only a person may do. If a node cannot be helped, say so and offer to stop. Do not edit, in the project folder, the files the run is going to change: landing
+the result is refused when a file it touches has been changed there.
+
+Several task files at once: `references/queue.md` (`pangoloop queue ...`). Writing a task card, or briefing a subagent to write one: `references/writing-a-card.md`.
 
 **9. Report at the end** from `pangoloop status <run> --json`: the verdict; what each node did, one line each; where the result is;
 what the review said; what was spent if the cost is known (`cost.usd` is null when unknown: say "unknown", not zero; it counts the run's workers, not the
-readers' sessions of step 5); what is left.
-**Where the result is, exactly:** the accepted work is in the project's working folder as one uncommitted change on top of the
-commit the run started from (`git status`, `git diff`). The run commits nothing to the user's branch (the setup commits of steps 2 and 5 are yours: say so). The nodes' branches `sg/<node>`
+readers' sessions of the plan check); what is left.
+**Where the result is, exactly:** the run works in a workspace of its own and never writes to the project folder. A verified run's work is
+ONE commit on the branch `pangoloop/<run>/result`. A detached run, which is how you start it, does not land: after a verified verdict run
+`pangoloop land <run>`, which puts the commit into the project's working folder as one uncommitted change on top of the commit the run
+started from (`git status`, `git diff`) and removes the workspace. If `land` refuses (HEAD has moved, or a file it touches has been changed
+there), say which, and leave the result on its branch. The run commits nothing to the user's branch (the setup and plan commits are yours: say so). The nodes' branches `pangoloop/<run>/n/<node>`
 and the chain `refs/pangoloop/<run>/tip` remain in the repository. If the verdict is not `verified`, say why in plain words (the
 node that failed and its reason, a review that did not pass, a limit) and offer the next step: fix the plan and
 `pangoloop resume <run>`, or stop.
@@ -106,10 +112,10 @@ node that failed and its reason, a review that did not pass, a limit) and offer 
 ## What you never do, and what to tell the user
 
 - You never push, merge or delete branches for the user, and you never commit the result for them unless they ask. The branches
-  `sg/*` are theirs to delete (`git branch -D 'sg/*'`).
+  `pangoloop/*` are theirs to delete (`git branch -D 'pangoloop/<run>/*'`).
 - The page has no login: anyone who can reach the address can read the runs and answer requests. Keep it on the machine.
 - Workers run shell commands as the user. The deny list of commands (`git push`, `sudo`, `rm -rf`, `ssh` and some others) is a
   seat belt, not a sandbox: other spellings of the same command get through, workers can read files outside their worktree, and
   they can reach the network. Do not point a run at a repository that holds secrets. Say this once, before the first run in a project.
 - A run costs model sessions. Say roughly how many (about one per model node, plus repair and review rounds) before you start.
-- `write_scope` in a plan is text for the worker; the engine does not enforce it. Keep the nodes' files disjoint in the plan itself.
+- `write_scope` in a plan is a list of paths (`src/a.py, tests/`) or `nothing`; with node worktrees the engine checks every worker's change against it. Write the real files, not a sentence (a sentence is not checked), and keep the nodes' files disjoint.

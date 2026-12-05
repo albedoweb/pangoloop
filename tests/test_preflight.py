@@ -26,7 +26,7 @@ class StubRunner:
         self.lock = threading.Lock()
         self.active = self.peak = 0
 
-    def run(self, session, model, provider, prompt, cwd, toolsets, max_turns, folder, timeout=None):
+    def run(self, session, model, provider, prompt, cwd, toolsets, max_turns, folder, timeout=None, policy=None):
         with self.lock:
             self.calls.append(dict(session=session, model=model, provider=provider, prompt=prompt, toolsets=toolsets,
                                    max_turns=max_turns, folder=folder))
@@ -40,13 +40,38 @@ class StubRunner:
 
 
 class Prompt(unittest.TestCase):
-    def test_prompt_is_the_recorded_text_word_for_word(self):
-        # tests/fixtures/preflight/prompt.txt is the prompt of the shell script this module was ported from, kept as it was
+    def test_prompt_keeps_the_recorded_text_of_the_three_kinds(self):
+        # tests/fixtures/preflight/prompt.txt is the prompt of the shell script this module was ported from, kept as it was. The prompt is
+        # now the reader role (examples/roles/reader.md) and the engine's contract after it, so the whole text is no longer that one: the
+        # paragraph of the three kinds and the paragraph of what a fault holds are still its words.
         with open(os.path.join(support.ROOT, 'tests', 'fixtures', 'preflight', 'prompt.txt')) as handle:
             body = handle.read()
-        self.assertEqual(preflight.PROMPT, body)
-        self.assertEqual(preflight.prompt_for('/x/plan.md'), body.replace('$FILE', '/x/plan.md'))
+        kinds = body[body.index('Report only these three kinds of fault:'):body.index('Your first line is exactly')]
+        self.assertIn(kinds.strip(), preflight.PROMPT)
+        self.assertEqual(preflight.prompt_for('/x/plan.md'), preflight.PROMPT.replace('$FILE', '/x/plan.md'))
         self.assertIn('Read the file /x/plan.md in full', preflight.prompt_for('/x/plan.md'))
+        self.assertIn('your first line is exactly "COUNT: <number of faults>"', preflight.prompt_for('/x/plan.md'))
+        self.assertNotIn('VERDICT: RETURN', preflight.prompt_for('/x/plan.md'), 'by hand the sentence that returns cards is never asked')
+        self.assertIn('VERDICT: RETURN', preflight.prompt_for('/x/plan.md', gate='contradiction'))
+        self.assertIn('VERDICT: RETURN', preflight.prompt_for('/x/plan.md', gate='any'))
+        self.assertNotIn('VERDICT: RETURN', preflight.prompt_for('/x/plan.md', gate='off'))
+
+    def test_the_sentence_that_asks_for_a_return_is_the_narrow_one_with_the_gate_and_absent_without_it(self):
+        """December 5, 2026: a reader returns a card only when a worker would have to guess or a criterion cannot be tested."""
+        for gate in ('verdict', 'contradiction', 'any'):
+            text = preflight.engine_contract(gate)
+            self.assertTrue(text.endswith(preflight.RETURN_SENTENCE), gate)
+            for part in ('End your answer with the line "VERDICT: RETURN" only when the file is a task card',
+                         'a worker would have to guess what is wanted, or a test of one of its criteria cannot be written, or a criterion cannot be met '
+                         'inside what the card allows to be changed: two criteria cannot both hold, a criterion rests on a number, a name or a mapping '
+                         'that is wrong or missing, or the work needs a change the card forbids.',
+                         'A fault that a competent worker would resolve in the one sensible way is an item of your list and no reason to return.',
+                         'Text that the card itself marks as not a criterion (notes, history, hints) is not judged as a criterion.'):
+                self.assertIn(part, text, gate)
+        self.assertTrue(preflight.RETURN_SENTENCE.startswith(' End'), 'the leading space stays')
+        for gate in ('off', None):
+            self.assertNotIn('VERDICT', preflight.engine_contract(gate), gate)
+        print('RETURN SENTENCE:', preflight.RETURN_SENTENCE.strip())
 
     def test_parameters_are_the_shell_scripts(self):
         self.assertEqual((preflight.TOOLSETS, preflight.MAX_TURNS), ('file', 40))
@@ -164,8 +189,10 @@ class ReadersFromTheConfiguration(unittest.TestCase):
             code, out, _ = self.main('--reader', 'careful')
             both, _, _ = self.main('--out', f'{self.home}/pf-all')
         self.assertEqual((code, both), (0, 0))
-        self.assertEqual([(c['model'], c['provider']) for c in calls],
-                         [('model-b', 'provider-b'), ('model-a', 'provider-a'), ('model-b', 'provider-b')])
+        seen = [(c['model'], c['provider']) for c in calls]
+        self.assertEqual(seen[0], ('model-b', 'provider-b'))   # the one reader that was asked for by name
+        # the two readers of the second call start together: either may reach the runner first
+        self.assertEqual(sorted(seen[1:]), [('model-a', 'provider-a'), ('model-b', 'provider-b')])
         self.assertIn('careful', out)
 
     def test_an_unknown_name_is_refused_with_the_known_ones(self):

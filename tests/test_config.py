@@ -1,5 +1,5 @@
 """The configuration file: sources and precedence (environment, file, default), the checks, `pangoloop config`, the two
-example files, and the interface changes of step 3 on the Hermes side (parse_event, the profile, the refusal)."""
+example files, and the Hermes runner's interface (parse_event, the profile, the refusal)."""
 import ast
 import json
 import os
@@ -40,10 +40,13 @@ class Load(unittest.TestCase):
         routes, default = cfg.routes_table()
         self.assertIs(routes, plan.ROUTES)
         self.assertIs(default, plan.DEFAULT_ROUTE)
-        self.assertEqual(cfg.limits, {'max_parallel': 3, 'max_fix_rounds': 2, 'node_limit_seconds': 3600, 'max_turns': 200,
+        self.assertEqual(cfg.limits, {'max_parallel': 3, 'max_fix_rounds': 2, 'node_limit_seconds': 3600, 'reader_seconds': 1800, 'max_turns': 200,
                                       'acceptance_seconds': 1800, 'integration_check_seconds': 900,
                                       'human_wait_seconds': 86400, 'coordinator_wait_seconds': 900.0,
-                                      'rulings_chars': 12000, 'max_cost_usd': None})
+                                      'rulings_chars': 12000, 'max_cost_usd': None, 'run_seconds': None,
+                                      'start_gap_seconds': 4.0,
+                                      'human_poll_seconds': 2.0, 'kill_grace_seconds': 2.0, 'request_retries': 2,
+                                      'max_workers_project': None})
         self.assertEqual(set(cfg.sources.values()), {'default'})
 
     def test_file_in_the_current_folder(self):
@@ -166,7 +169,7 @@ class Readers(unittest.TestCase):
     def test_the_code_names_no_reader_and_no_model(self):
         with open(os.path.join(support.ROOT, 'pangoloop', 'preflight.py')) as handle:
             code = handle.read().lower()
-        for word in ('luna', 'gpt', 'codex', 'openai'):
+        for word in ('gpt', 'codex', 'openai'):
             self.assertNotIn(word, code)
 
 

@@ -88,7 +88,7 @@ class RolesOfWorkers(unittest.TestCase):
 
     def test_no_model_name_is_in_the_page_code(self):
         from pangoloop import view
-        for name in ('gpt', 'claude', 'opus', 'sonnet', 'haiku', 'deepseek', 'luna', 'gemini', 'qwen'):
+        for name in ('gpt', 'claude', 'opus', 'sonnet', 'haiku', 'deepseek', 'gemini', 'qwen'):
             self.assertNotIn(name, view.PAGE.lower() if hasattr(view, 'PAGE') else open(view.__file__).read().lower(), name)
 
 

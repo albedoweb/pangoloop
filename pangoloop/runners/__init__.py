@@ -39,6 +39,19 @@ slots, stopping); a runner only describes the command and the output. A runner i
             exit_code the harness's own exit code or status, when the line carries it (kind 'result')
         (`parse_events(line)` returns the list of every record of a line; a line may hold several blocks.)
 
+    check_setup() -> list[tuple[str, str, str]]
+        What `pangoloop doctor` asks: (name, state, detail) for each thing the runner needs on this machine (its command on PATH,
+        a named profile). State is `ok`, `FAIL` or `skipped`; the detail of a failure is one sentence that says what to do. [] by
+        default.
+
+    isolate(command, env, cwd, policy) -> (command, env)
+        The command and environment of one session under the isolation policy (pangoloop/isolation.py), or the same ones when the runner
+        cannot confine a session (Hermes: its tools run inside a gateway that the person sandboxes; the canary proves it). Called by
+        every session start, by the same function (`isolation.apply`), so that the canary runs exactly as a worker does.
+
+    identity() -> dict | None
+        What a recorded canary result is bound to (Hermes: the gateway's process id and start time); None when there is nothing to bind to.
+
     retry_after_refusal(stderr_text, exit_code, answer='') -> bool
         True when the session ended because the harness refused to admit it or the service was busy, so that the engine
         should wait `refusal_wait_seconds` and start it again, at most `refusal_max_waits` times.
@@ -64,7 +77,7 @@ import subprocess
 import time
 
 
-LEGACY_RUNNER = 'hermes'   # the runner of every run recorded before step 3 (they have no `runner` file)
+LEGACY_RUNNER = 'hermes'   # the runner of every run recorded before the runner was named in the run folder (they have no `runner` file)
 
 
 @dataclasses.dataclass
@@ -74,6 +87,7 @@ class RunResult:
     reported_model: str | None = None
     usage: dict | None = None
     notes: list = dataclasses.field(default_factory=list)
+    stopped_by: str | None = None   # `timeout` / `node_limit`: the engine ended the session at its time limit (the exit code is then 124)
 
 
 def short(value, limit: int) -> str:
@@ -94,10 +108,27 @@ def arg_summary(args) -> str:
     return short(json.dumps(args, ensure_ascii=False), 160)
 
 
+def end_session(process: subprocess.Popen, grace: float = 5.0) -> None:
+    """Ends a session that ran over its time limit: SIGTERM to its process group, up to `grace` seconds for the leader to go (it is
+    collected the moment it does, so no zombie stays), then SIGKILL to the group for whatever is left in it, and a bounded wait to collect
+    the leader if it was still there. It never raises: a group that is gone is `ProcessLookupError`, and on macOS a group whose only member
+    is a zombie that nobody collected yet is `PermissionError` (EPERM); both mean "already gone". It returns at once when the process is."""
+    for sign in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sign)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
+
+
 class Runner:
     """Defaults of the interface. A runner overrides command, read_events and parse_event."""
     name = ''
     stdin_closed = False
+    confines = False   # True: `isolate` can put one session under a boundary of the engine's own (Claude Code); Hermes cannot
     refusal_wait_seconds = 20
     refusal_max_waits = 45
 
@@ -121,31 +152,50 @@ class Runner:
     def parse_events(self, line) -> list:
         raise NotImplementedError
 
+    def check_setup(self) -> list[tuple[str, str, str]]:
+        return []
+
+    def helper_patterns(self) -> list[str]:
+        """Regular expressions (matched with `re.search` against a process's whole command) for the processes a session of this runner starts for
+        its own use and reaps itself (language servers for its file tools, say). `pangoloop/leftovers.py` lists such a process apart, as a helper:
+        never a leftover, never ended. A runner that has none returns []."""
+        return []
+
+    def isolate(self, command: list[str], env: dict, cwd: str | None, policy) -> tuple[list[str], dict]:
+        return command, env
+
+    def identity(self, fresh: bool = False) -> dict | None:
+        """What a canary result is bound to (None: nothing). `fresh` skips any value kept for a short time; a canary being recorded asks for it."""
+        return None
+
     def retry_after_refusal(self, stderr_text: str, exit_code: int, answer: str = '') -> bool:
         return False
 
     def run(self, session: str, model: str, provider: str, prompt: str, cwd: str, toolsets: str,
-            max_turns, folder: str, timeout: float | None = None) -> RunResult:
+            max_turns, folder: str, timeout: float | None = None, policy=None) -> RunResult:
         os.makedirs(folder, exist_ok=True)
         prompt_file = f'{folder}/prompt.txt'
         with open(prompt_file, 'w') as handle:
             handle.write(prompt)
         command = self.command(session, model, provider, prompt_file, toolsets, max_turns)
+        timed_out = False
         environment = dict(os.environ, **self.env(session, model, provider))
+        if policy is not None:   # the isolation of a worker (pangoloop/isolation.py): the same function a run's worker goes through
+            from pangoloop import isolation
+            command, environment = isolation.apply(self, command, environment, cwd, policy)
         with open(f'{folder}/events.jsonl', 'w') as events, open(f'{folder}/stderr.log', 'w') as errors:
             process = subprocess.Popen(command, cwd=cwd, stdout=events, stderr=errors, start_new_session=True,
                                        env=environment, stdin=subprocess.DEVNULL if self.stdin_closed else None)
             try:
                 code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                for sign in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(process.pid, sign)
-                    except ProcessLookupError:
-                        break
-                    time.sleep(5)
+                end_session(process)
                 code = 124
-        return self.read_events(f'{folder}/events.jsonl', code)
+                timed_out = True
+        result = self.read_events(f'{folder}/events.jsonl', code)
+        if timed_out:
+            result.stopped_by = 'timeout'
+        return result
 
 
 def get_runner(name: str, settings: dict | None = None):

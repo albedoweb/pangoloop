@@ -5,7 +5,7 @@
 ## Checks
 
 - [ ] The branch is not `main`, and it contains the current `main` (`git merge main`)
-- [ ] `python3 -m unittest discover -s tests` passes (state the result: tests run, skipped, expected failures)
+- [ ] `python3 scripts/test.py` passes (state the result: the count of tests and the exit status)
 - [ ] A new behaviour has a test that fails without it; stubs only, no real model, service or network
 - [ ] No dependency added (standard library only)
 - [ ] One fault or one change per commit; messages in the style of `git log`

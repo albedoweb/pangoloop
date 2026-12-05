@@ -7,7 +7,8 @@ that module because an installed package has no examples/ folder; tests/test_kin
 import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ORDER = ('coder', 'test-writer', 'interface-builder', 'researcher', 'reviewer', 'security-reviewer', 'simplicity-reviewer')
+ORDER = ('coder', 'test-writer', 'hidden-test-writer', 'interface-builder', 'researcher', 'merger', 'reviewer', 'security-reviewer',
+         'simplicity-reviewer', 'reader')
 
 
 def main() -> int:

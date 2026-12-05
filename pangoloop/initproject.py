@@ -4,9 +4,10 @@
                    [--route <category>=<model@provider>]... [--reader <name>=<model@provider>]... [--force]
 
 It writes `pangoloop.toml` from a named preset (the values are filled from the options, so that a program can pass what a person
-answered), makes `.pangoloop/runs`, `.pangoloop/plans` and `.pangoloop/roles` with a short README in each, copies the example
-roles into the roles folder (an existing role file is never replaced), adds `.pangoloop/runs/` to the project's `.gitignore`
-(plans and roles are not ignored: a project may want them in git), and prints what it did and the next command. It refuses to
+answered), makes `.pangoloop/runs`, `.pangoloop/plans`, `.pangoloop/roles` and `.pangoloop/templates` with a short README in each, copies
+the example roles and the plan templates of `pangoloop task` into their folders (an existing file is never replaced), adds the runs
+folder, the queue folder and the page's two files to the project's `.gitignore`
+(plans, roles and templates are not ignored: a project may want them in git), and prints what it did and the next command. It refuses to
 overwrite an existing `pangoloop.toml` without `--force`, writes nothing outside the folder, and runs no git command that
 changes anything: in a folder that is not a git repository it says that a run needs one (`git init` is yours).
 """
@@ -17,7 +18,8 @@ import re
 import subprocess
 import sys
 
-from pangoloop import config, example_roles, project
+import pangoloop
+from pangoloop import config, example_roles, example_templates, project
 from pangoloop.plan import PLACEHOLDER_MODELS
 
 PRESET_NAMES = ('claude-code-only', 'hermes-mixed', 'one-model')
@@ -60,11 +62,12 @@ FOLDER_READMES = {
              "of what happened, and the accepted work is in your repository, not here. Do not edit it by hand.\n"),
     'plans': ("# Plans\n\nPut the plans of this project here: one Markdown file per plan (`pangoloop run <name>` looks for\n"
               "`<name>`, `<name>.md` in this folder when the name is not a path). The format is explained at the top of the\n"
-              "toy plan, `examples/toy/plan.md`; `pangoloop preflight <plan> --strict` checks one before a run.\n\n"
+              "toy plan, `examples/toy/plan.md` in the package's repository; `pangoloop preflight <plan> --strict` checks one before a run.\n\n"
               "A node has a `kind` (what the engine does with it) and, for a node that has a model worker, a `role` (who the\n"
               "worker is: a file in `.pangoloop/roles/`).\n\n"
               "Git does NOT ignore this folder: plans are worth committing. If you would rather not, add the folder to\n"
               "your `.gitignore`.\n"),
+    'templates': example_templates.FOLDER_README,
     'roles': ("# Roles\n\nA role is who a worker is: a Markdown file `<name>.md` here. A small header between `---` lines says\n"
               "which kinds of node it may be used with, its category (which picks the model route) and a one-line\n"
               "description; the rest of the file is the prompt the engine puts before the node's task.\n\n"
@@ -109,7 +112,8 @@ def render(preset: str, runner: str | None, routes: list[str], readers: list[str
     if readers:
         people = dict(pair(item, '--reader') for item in readers)
     lines = [f'# pangoloop.toml, made by `pangoloop init --preset {preset}`.', f'# {base["about"]}', f'# {PLACEHOLDER_NOTE}',
-             '# `pangoloop config` prints what is in effect and where each value came from.', '',
+             '# `pangoloop config` prints what is in effect and where each value came from; `pangoloop doctor` checks the set-up.', '',
+             '[engine]', f'minimum = {quote(pangoloop.__version__)}      # the oldest engine this project works with; a lower one stops with exit 2', '',
              '[runner]', f'name = {quote(runner)}                 # PANGOLOOP_RUNNER wins over this', '',
              '[routes]                         # a node\'s category picks its route; `default` is every category not listed']
     lines += [f'{key(name)} = {quote(model)}' for name, model in table.items()]
@@ -117,9 +121,40 @@ def render(preset: str, runner: str | None, routes: list[str], readers: list[str
     lines += [f'{key(name)} = {quote(model)}' for name, model in people.items()]
     lines += ['', '[limits]', '# max_cost_usd = 5.0             # no new worker starts once the run\'s known cost is over this']
     lines += [f'{name} = {value}' for name, value in base['limits'].items()]
-    lines += ['', '# Where things are kept, relative to this folder. These are the defaults; uncomment to move one.',
+    lines += ['', '# Everything below is commented out: uncomment what you need. The defaults are shown; SETUP.md, "Configuration", has every',
+              '# table in full.',
+              '', '# The Hermes runner: one profile for the engine\'s workers on a machine, shared by every project; the tool sets a worker is asked for.',
+              '# [runner.hermes]', '# profile = "workers"', '# toolsets = "file,terminal"     # add the names of a plug-in you use',
+              '', '# Where things are kept, relative to this folder (or absolute).',
               '# [paths]', '# runs = ".pangoloop/runs"', '# plans = ".pangoloop/plans"', '# roles = ".pangoloop/roles"',
-              '# [view]', '# port = 5420                    # else the first free port from 5420 upward', '']
+              '# templates = ".pangoloop/templates"', '# queue = ".pangoloop/queue"',
+              '# sealed = "~/.pangoloop/sealed/<project>-<hash>"   # the hidden checks, outside the project',
+              '# db = ".pangoloop/runs/pangoloop.db"   # the record of runs; "none" turns it off',
+              '# trees = "run"                  # "slot": each slot keeps its trees between runs, so a compiled project\'s builds stay warm',
+              '# trees_exclude = ["reports/", "data/raw/"]   # tracked paths no tree of the engine checks out (git sparse checkout); none of a plan\'s write scopes may lie in them',
+              '', '# The page of `pangoloop view`.',
+              '# [view]', '# port = 5420                    # else the first free port from 5420 upward',
+              '', '# What the plan templates of `pangoloop task` need of this project (see .pangoloop/templates/). Each command must',
+              '# exit 0 on a good tree; one line, no backtick (and no single quote in hidden_command).',
+              '# [tasks]', '# checks = ["python3 -m unittest"]          # format, lint, the test suite',
+              '# tests_compile = "python3 -m compileall -q tests"   # exits 0 when the tests compile (may be left out)',
+              '# tests_compile_on_base = "must-pass"   # "may-fail": for a compiled language, where a test that names what the task adds cannot compile on the base',
+              '# new_tests = ["tests/{id}_*.rs"]         # where a task\'s new visible test files go ({id} is the task id); a task header\'s new_tests: replaces it',
+              '# hidden_tests = "tests/hidden"             # a folder in the repository where hidden tests are put when they run',
+              '# hidden_command = "python3 -m unittest discover -s tests/hidden"   # runs the hidden tests in a copy that has them',
+              '', '# The dispatcher of `pangoloop queue`: many tasks at once.',
+              '# [queue]', '# max_running = 3                # tasks running at once',
+              '# ask_wait_hours = 12.0           # how long a request waits before the task gives its place away',
+              '# merge = "off"                   # "auto": verified tasks are merged one at a time',
+              '# main_branch = "main"            # the branch tasks are merged into',
+              '# tick_seconds = 5.0              # seconds between the dispatcher\'s passes',
+              '', '# Dollars per million tokens, so that a run\'s cost is known (all four numbers are required).',
+              '# The key is the model id, the part of a route before @provider: the route "acme-large@acme" is priced by "acme-large"',
+              '# (a prefix of the id the runner reports works too). Invented names and numbers; copy yours from the price list.',
+              '# [prices]', '# "acme-large" = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 }',
+              '', '# Variables added to every worker and command; a value may hold {project}, {run}, {run_dir}, {workspace}, {slot}, {purpose}, {cwd}, {tree}.',
+              '# A build folder outside the trees must be one tree\'s own: name {tree} (and {run}, or {slot} with trees = "slot").',
+              '# [env]', '# CARGO_TARGET_DIR = "{project}/.cache/{run}/{tree}/target"', '']
     return '\n'.join(lines)
 
 
@@ -132,11 +167,12 @@ def git_facts(folder: str) -> tuple[str | None, bool]:
     return os.path.realpath(top.stdout.strip()), head.returncode == 0
 
 
-IGNORED = ('.pangoloop/runs/', '.pangoloop/view.json', '.pangoloop/view.log')   # what the package writes there and git must not carry
+IGNORED = ('.pangoloop/runs/', '.pangoloop/queue/', '.pangoloop/view.json', '.pangoloop/view.log',
+           '.pangoloop/isolation.json', '.pangoloop/isolation.json.lock', '.pangoloop/canary/')   # what the package writes there and git must not carry
 
 
 def ignore_runs(folder: str) -> str:
-    """Adds the runs folder and the page's two files (`.pangoloop/runs/`, `.pangoloop/view.json`, `.pangoloop/view.log`) to the
+    """Adds the runs folder, the queue's folder and the page's two files and the canary's record and its lock (`.pangoloop/runs/`, `.pangoloop/queue/`, `.pangoloop/view.json`, `.pangoloop/view.log`, `.pangoloop/isolation.json`, `.pangoloop/isolation.json.lock`) to the
     folder's .gitignore (made when absent); a line that is there already is not added again, and the whole `.pangoloop` folder
     ignored covers all. Plans and roles are not ignored. What was done, as a sentence."""
     path = os.path.join(folder, '.gitignore')
@@ -199,6 +235,19 @@ def init(folder: str, preset: str, runner: str | None, routes: list[str], reader
         actions.append('copied the example roles: ' + ', '.join(made))
     if kept:
         actions.append('left your roles as they are: ' + ', '.join(kept))
+    made, kept = [], []
+    for template_name, body in example_templates.TEMPLATES.items():
+        path = os.path.join(project.folder(folder, 'templates', {}), template_name)
+        if os.path.exists(path):
+            kept.append(template_name)
+            continue
+        with open(path, 'w') as handle:
+            handle.write(body)
+        made.append(template_name)
+    if made:
+        actions.append('wrote the plan templates: ' + ', '.join(made))
+    if kept:
+        actions.append('left your templates as they are: ' + ', '.join(kept))
     actions.append(ignore_runs(folder))
     notes = []
     top, has_commit = git_facts(folder)
@@ -209,8 +258,8 @@ def init(folder: str, preset: str, runner: str | None, routes: list[str], reader
                      'so make the project at the repository root')
     elif not has_commit:
         notes.append('the repository has no commit yet; a run starts from one: commit your files first')
-    notes.append('commit pangoloop.toml, .gitignore and, if you want them in git, the plans and roles, before a run '
-                 '(untracked files are carried through a run as work in progress, then left as they were)')
+    notes.append('commit .gitignore, pangoloop.toml and, if you want them in git, the plans and roles, before a run: a run starts '
+                 'from the last commit, and its workspace has no uncommitted or untracked file of yours')
     routes_now = {**loaded.routes, 'default': loaded.default_route}
     holders = sorted(name for name, (model, _) in routes_now.items() if model in PLACEHOLDER_MODELS)
     if holders:
@@ -224,8 +273,9 @@ def init(folder: str, preset: str, runner: str | None, routes: list[str], reader
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='pangoloop init', formatter_class=argparse.RawDescriptionHelpFormatter,
-        description='Makes a folder ready to be a project: pangoloop.toml, .pangoloop/{runs,plans,roles}, the example roles,\n'
-                    'and .pangoloop/runs/ in .gitignore. Asks nothing; refuses to overwrite a pangoloop.toml without --force.',
+        description='Makes a folder ready to be a project: pangoloop.toml, .pangoloop/{runs,plans,roles,templates}, the example roles,\n'
+                    'the plan templates of `pangoloop task`, and the runs folder, the queue folder and the page files in .gitignore.\n'
+                    'Asks nothing; refuses to overwrite a pangoloop.toml without --force.',
         epilog='example:\n  pangoloop init --preset claude-code-only --route default=sonnet --route review=opus\n'
                '  pangoloop init ~/code/app --runner hermes --route default=a-model@a-provider --reader quick=a-model@a-provider')
     parser.add_argument('folder', nargs='?', default='.', help='the project folder (default: the current folder)')

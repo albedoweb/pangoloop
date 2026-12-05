@@ -178,7 +178,7 @@ class Cases:
         self.assertEqual(s.tags('r1')[:3], ['01-a', '02-b', '03-b'])
         if self.WORKTREES:
             self.assertTrue(os.path.isdir(os.path.join(s.folder('r1'), 'wt', 'b-interrupted-1')), 'the old copy is kept')
-            self.assertIn('sg/b-interrupted-1', helpers.vcs(s.repo, 'branch', '--list', 'sg/b*'))
+            self.assertIn('pangoloop/r1/n/b-interrupted-1', helpers.vcs(s.repo, 'branch', '--list', 'pangoloop/r1/n/b*'))
 
     def test_kill_9_during_the_acceptance(self):
         command = '`touch "$STUB_DIR/acc.started"; if [ -f "$STUB_DIR/acc.go" ]; then true; else sleep 60; fi`'

@@ -14,7 +14,9 @@ How to change this repository. It describes how the work is done.
 ## The suite must pass
 
 ```
-python3 -m unittest discover -s tests          # all of it: about two minutes, no network, no model call
+python3 scripts/test.py                        # all of it, a test file per process, in parallel: no network, no model call
+python3 scripts/test.py resume queue --durations 10   # the files whose name holds a word; the ten slowest tests
+python3 -m unittest discover -s tests          # the same tests in one process: several times slower
 python3 -m unittest discover -s tests -p 'test_resume.py'   # one module
 ```
 
@@ -27,15 +29,12 @@ python3 -m unittest discover -s tests -p 'test_resume.py'   # one module
   (`test_the_pages_script_is_valid_javascript`) skips itself when `node` is not installed. One test is an expected failure
   by design (`test_ui_whole_script`): when it starts to pass, remove its marker.
 - A test that cannot run on some system is marked to skip with the reason, never deleted.
-- Linux: the workflow runs the suite on GitHub at every push. Its first run (November 24, 2026) failed five tests for two
-  reasons, both fixed: the engine copied `node_modules` with a `cp` flag only macOS has, and three tests assumed that the
-  shell which runs a command replaces itself with it (the `sh` of macOS does, the `sh` of most Linux systems does not). No
-  real run with a model has been made on Linux. No test uses a macOS-only tool. The
-  desktop notification (`osascript`, `terminal-notifier`) is switched off or replaced in every test, `git` is always given an
-  identity and `init -b work` on the command line, and the `ps -o lstart=`, `ps -axo pid=,ppid=` and `pgrep -f` forms used by the
-  engine and the tests are the ones procps on Linux accepts. Where a first run on Linux fails, look first at the process
-  start time that `ps` reports (`lstart`: the engine compares it to tell a reused process id from the same process, and on a
-  virtual machine whose clock was corrected the value can move by a second) and at timing on a slow runner.
+- Linux: the workflow runs the suite on GitHub at every push. Its first run, on November 24, 2026, found two portability faults, both fixed: a `cp` flag that only macOS has, and tests that assumed the shell replaces itself with the command it runs. No real run with a model has been made on Linux, and no test uses a
+  macOS-only tool. The desktop notification (`osascript`, `terminal-notifier`) is switched off or replaced in every test, `git` is
+  always given an identity and `init -b work` on the command line, and the `ps -o lstart=`, `ps -axo pid=,ppid=` and `pgrep -f`
+  forms used by the engine and the tests are the ones procps on Linux accepts. Where a run on Linux fails, look first at the
+  process start time that `ps` reports (`lstart`: the engine compares it to tell a reused process id from the same process, and on
+  a virtual machine whose clock was corrected the value can move by a second) and at timing on a slow runner.
 
 ## One fault, one commit
 
@@ -43,7 +42,7 @@ python3 -m unittest discover -s tests -p 'test_resume.py'   # one module
   paragraph of what and why, with the numbers that were measured.
 - **The documents travel with the change**: the help texts (`pangoloop <command> --help`) and `examples/toy/plan.md` for anything
   the code reads or writes (variables, files, exit codes, the plan format), the README for what a user sees, `docs/SETUP.md` and
-  the comments of the presets for settings, `ROADMAP.md` for what is planned. A change whose behaviour is not in the documents is
+  the comments of the presets for settings, `ROADMAP.md` for what is planned, `CHANGELOG.md` for what changed. A change whose behaviour is not in the documents is
   not finished.
 - Do not mix a move or a rename with a change of behaviour in one commit.
 
@@ -57,5 +56,5 @@ python3 -m unittest discover -s tests -p 'test_resume.py'   # one module
 
 ## Releases
 
-A version is the number in `pangoloop/__init__.py` (one place). A release is a tag `vX.Y.Z` on a commit of `main` whose suite
-passed; the maintainer makes it, not a pull request. No tag exists yet.
+A version is the number in `pangoloop/__init__.py`; `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and the `version:` line of `skills/pangoloop/SKILL.md` repeat it, and a test checks that they agree. A release has a section in `CHANGELOG.md`. A release is a tag `vX.Y.Z` on a commit of `main` whose suite
+passed; the maintainer makes it, not a pull request. Releases are tagged `v<version>`, with the version that `pangoloop/__init__.py` has on that commit.

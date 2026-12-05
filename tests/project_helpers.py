@@ -65,11 +65,12 @@ def git(cwd: str, *args: str) -> str:
 
 
 def toy_repository(root: str, name: str = 'proj') -> str:
-    """A git repository with a commit, holding the toy calculator (calc.py and its test)."""
+    """A git repository with a commit, holding the toy calculator (calc.py and its test) and a .gitignore for the interpreter's
+    caches: the engine's write-scope check looks at every file git does not ignore, and running the tests makes `__pycache__`."""
     folder = os.path.join(root, name)
     os.makedirs(folder)
     git(folder, 'init', '-q', '-b', 'main')
-    for path, text in (('calc.py', CALC), ('test_calc.py', TEST_CALC)):
+    for path, text in (('calc.py', CALC), ('test_calc.py', TEST_CALC), ('.gitignore', '__pycache__/\n')):   # a Python project ignores its caches
         with open(os.path.join(folder, path), 'w') as handle:
             handle.write(text)
     git(folder, 'add', '-A')

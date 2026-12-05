@@ -1,6 +1,6 @@
 """The plan format, in one place: what the engine (graph.py) and the viewer (view.py) both read.
 
-Moved here from the two files on November 18, 2026 (step 2), where each had its own copy: the routes, the node
+Moved here from the two files on November 18, 2026, where each had its own copy: the routes, the node
 fields, the patterns that find a verdict, a finding and an asking line, the default number of fix rounds, and the
 parser. The engine's parser is strict (a plan fault stops the run); the viewer's is tolerant (`strict=False`: a missing
 field is an empty string, a missing `## Nodes` is no nodes), because it must show whatever is in a folder.
@@ -13,21 +13,47 @@ from pangoloop.roles import KINDS, NO_WORKER_KINDS, WORKER_KINDS
 MAX_REPAIRS = 2   # oh-my-hermes: two repairs per node
 DEFAULT_MAX_FIX_ROUNDS = MAX_REPAIRS   # SG_MAX_FIX_ROUNDS defaults to this; the viewer assumes it for a run with no result.json
 
-TOOLSETS = 'file,terminal,omh-lsp'   # what a delegated child has: the lead's tool sets without delegation and omh
+TOOLSETS = 'file,terminal'   # the built-in tool sets of a worker; a project adds its own with `[runner.hermes] toolsets` (pangoloop/config.py)
 # category -> (model, provider) for the Hermes runner. PLACEHOLDERS: no model name is built in; a project names its own
 # in `[routes]` of the configuration file (see examples/presets/). Without them a Hermes run asks Hermes
 # for a model called `default-model`, which it will refuse.
 ROUTES = {'review': ('review-model', 'example-provider'),
           'ui': ('ui-model', 'example-provider')}   # 'ui': interface nodes
 DEFAULT_ROUTE = ('default-model', 'example-provider')
-# category -> tool sets; every category not listed has TOOLSETS ('ui' gets vision, added 2026-11-17)
-CATEGORY_TOOLSETS = {'ui': TOOLSETS + ',vision'}
+FIX_CATEGORIES = ('default', 'deep', 'review', 'ui')   # what `fix_category` may name: the categories the engine's routes know
+
+
+def category_toolsets(base: str) -> dict[str, str]:
+    """category -> tool sets over the project's `base` string; every category not listed has `base` itself. 'ui' gets `vision` added
+    (2026-11-17), once."""
+    names = base.split(',')
+    return {'ui': base if 'vision' in names else base + ',vision'}
+
+
 # The models of the placeholder routes: a run whose nodes resolve to one of them stops before it starts (exit 2).
 PLACEHOLDER_MODELS = frozenset({'default-model', 'review-model', 'ui-model'})
 
 
 def is_placeholder(route: tuple[str, str]) -> bool:
     return route[0] in PLACEHOLDER_MODELS
+
+
+MAX_FIX_ROUNDS_FIELD = 20   # the largest `fix_rounds` a node may say
+
+
+def exclusive_names(text: str) -> list[str]:
+    """The names of a node's `exclusive` field, sorted and without repeats; [] when the field is empty or any name is not
+    letters, digits and dashes."""
+    names = [part.strip() for part in (text or '').split(',')]
+    if not names or any(not re.fullmatch(r'[A-Za-z0-9-]+', name) for name in names):
+        return []
+    return sorted(set(names))
+
+
+def fix_limit(node: dict, default: int) -> int:
+    """The repair rounds a review or acceptance node may use: its `fix_rounds`, else `default` (max_fix_rounds)."""
+    text = (node.get('fix_rounds') or '').strip()
+    return int(text) if text.isdigit() else default
 
 
 def kind_of(node: dict) -> str:
@@ -54,6 +80,15 @@ def role_of(category: str, routes: dict) -> str:
     return 'other' if category in routes else 'coder'
 
 
+def placeholder_refusal(unset: list[str]) -> str:
+    """The sentence of a run that stops before it starts because routes it needs are still placeholders (`unset`: their keys)."""
+    return ('pangoloop: ' + ('the route ' if len(unset) == 1 else 'the routes ') + ', '.join(f'"{key}"' for key in unset)
+            + (' is' if len(unset) == 1 else ' are') + ' still a placeholder, and this plan has nodes that need '
+            + ('it' if len(unset) == 1 else 'them') + '. Write ' + ' and '.join(f'{key} = "model@provider"' for key in unset)
+            + ' under [routes] in the configuration file (see docs/SETUP.md and examples/presets/), then run again; '
+            'nothing was started.')
+
+
 def placeholder_routes(nodes: list[dict], routes: dict, default: tuple[str, str]) -> list[str]:
     """The `[routes]` keys that a plan needs and that are still placeholders, in the order the plan meets them. A node
     that has no model (a script node, a `human` node) needs none; a `review` node uses `review`; an `acceptance` node
@@ -63,7 +98,7 @@ def placeholder_routes(nodes: list[dict], routes: dict, default: tuple[str, str]
         role = kind_of(node)
         if role in ('script', 'human'):
             continue
-        for category in ((node['category'],) if role != 'acceptance' else (node['category'], 'deep')):
+        for category in ((node['category'],) if role != 'acceptance' else (node['category'], node.get('fix_category') or 'deep')):
             if role == 'review':
                 category = node.get('route_category') or 'review'
             key = route_name(category, routes)
@@ -78,7 +113,9 @@ REQUIRED = ('label', 'category', 'role', 'depends_on', 'write_scope') + CONTRACT
 # category and the four other contract lines are optional for it (category defaults to `script`, the rest to '').
 SCRIPT_REQUIRED = ('label', 'role', 'depends_on', 'write_scope')   # and STEPS or steps_file (or both)
 STEPS_FILE_FORMATS = ('moves',)   # `steps_file_format: moves`: every line is `<old><TAB><new>`, one `move` each
-FIELDS = REQUIRED + ('kind', 'STEPS', 'steps_file', 'steps_file_format', 'may_be_empty')
+FIELDS = REQUIRED + ('kind', 'STEPS', 'steps_file', 'steps_file_format', 'may_be_empty', 'freeze', 'fix_rounds', 'fix_category', 'exclusive', 'replay', 'answer_check')
+# `replay: <commit>` of a build node: a commit id or a ref name (the engine finds out whether it exists, before the run starts)
+REPLAY_VALUE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_./@^~+-]*')
 NO_SCOPE = ('nothing', 'none')   # a write_scope that says the node writes nothing (case and a final full stop ignored)
 STEP_WORDS = ('delete', 'delete?', 'move', 'run')
 
@@ -86,6 +123,34 @@ STEP_WORDS = ('delete', 'delete?', 'move', 'run')
 # one list marker and bold marks.
 FINDING_LINE = r'(?m)^[ \t]*(?:[-*>][ \t]*)?(?:\*\*|__)?FINDING +\d+ *:'
 VERDICT = r'VERDICT:\s*(PASS|CHANGES REQUESTED)'
+# A review of a task card (a node with `answer_check: card-table`) writes a table before its verdict: one line starting with `CARD:` for each row.
+CARD_LINE = r'(?m)^[ \t]*(?:[-*>|][ \t]*)?(?:\*\*|__)?CARD:'
+PASS_WITH_FINDING = ('Your answer says `VERDICT: PASS` and also has {count} `FINDING <n>:` line{s}, so the engine cannot read it as a verdict. A finding that '
+                     'must be fixed means `VERDICT: CHANGES REQUESTED`; a remark that need not be fixed goes on a line that starts `NOTE:`, not on a '
+                     '`FINDING` line. Answer again, with the findings and the verdict in agreement.')
+NO_CARD_TABLE = ('This is a review of a task card, and your answer says `VERDICT: PASS` without the table: not one line starts with `CARD:`. Before '
+                 'the verdict write one `CARD:` line for each criterion of the card (met, partly or not met, with file and line), for each "must not '
+                 'change" sentence (untouched or changed) and for each test or assertion the card says is updated; a row that says partly, not met '
+                 'or changed is a finding. Then answer again with the verdict.')
+
+
+def last_verdict(text: str) -> str | None:
+    """`PASS` or `CHANGES REQUESTED`: the LAST `VERDICT:` line of a review's answer (a reviewer may write the word earlier, while reasoning)."""
+    found = list(re.finditer(VERDICT, text))
+    return found[-1].group(1) if found else None
+
+
+def verdict_refusal(text: str, verdict: str | None, card_table: bool = False, table_asked: bool = False) -> str:
+    """The sentence that says why an answer with a verdict is not read, or '' when it is read. A PASS that has a FINDING line is refused. With
+    `card_table` (a review of a task card) a PASS that has no `CARD:` line at all is refused too, once: `table_asked` says it was."""
+    if verdict != 'PASS':
+        return ''
+    findings = len(re.findall(FINDING_LINE, text))
+    if findings:
+        return PASS_WITH_FINDING.format(count=findings, s='' if findings == 1 else 's')
+    if card_table and not table_asked and not re.search(CARD_LINE, text):
+        return NO_CARD_TABLE
+    return ''
 # The last line of a node's answer when it stops to ask: `NEEDS HUMAN: <question>` (for the person, and only the
 # person) or `NEEDS COORDINATOR: <question>` (for the coordinator, the one who wrote the plan; a person may step in).
 ASK_LINE = r'(?m)^[ \t]*(?:[-*>][ \t]*)?(?:\*\*|__)?NEEDS (HUMAN|COORDINATOR):(?:\*\*|__)?[ \t]*'
@@ -160,6 +225,94 @@ def must_change(node: dict) -> bool:
     scope = (node.get('write_scope') or '').strip().rstrip('.').strip().lower()
     return (kind_of(node) == 'build' and scope not in NO_SCOPE
             and (node.get('may_be_empty') or '').strip().lower() != 'yes')
+
+
+class Scope:
+    """A readable write scope (December 3, 2026): a list of relative paths and patterns. A path (or a folder, with or without
+    a trailing `/`) allows itself and everything under it; a pattern may use `*` (not across `/`), `?` and `**` (across `/`),
+    and allows the files it matches and everything under a folder it matches. The empty scope allows nothing."""
+
+    def __init__(self, entries: list[str]) -> None:
+        self.entries = [entry for entry in entries]
+        self.matchers = [self._matcher(entry) for entry in self.entries]
+
+    @staticmethod
+    def _matcher(entry: str):
+        if not re.search(r'[*?\[]', entry):
+            folder = entry.rstrip('/')
+            return lambda path: path == folder or path.startswith(folder + '/')
+        regex, index = '', 0
+        text = entry.rstrip('/')
+        while index < len(text):
+            if text.startswith('**/', index):
+                regex += '(?:.*/)?'
+                index += 3
+            elif text.startswith('**', index):
+                regex += '.*'
+                index += 2
+            elif text[index] == '*':
+                regex += '[^/]*'
+                index += 1
+            elif text[index] == '?':
+                regex += '[^/]'
+                index += 1
+            else:
+                regex += re.escape(text[index])
+                index += 1
+        pattern = re.compile(regex + '(?:/.*)?$', re.S)
+        return lambda path: bool(pattern.match(path))
+
+    def allows(self, path: str) -> bool:
+        path = path.replace('\\', '/')
+        while path.startswith('./'):
+            path = path[2:]
+        return any(match(path) for match in self.matchers)
+
+    def __bool__(self) -> bool:
+        return bool(self.entries)
+
+    def union(self, other: 'Scope') -> 'Scope':
+        return Scope(self.entries + [entry for entry in other.entries if entry not in self.entries])
+
+    def text(self) -> str:
+        return ', '.join(f'`{entry}`' for entry in self.entries) if self.entries else 'nothing'
+
+
+def scope_entry_fault(entry: str) -> str | None:
+    """Why one entry of a write_scope list is not a relative path or pattern, or None when it is."""
+    if not entry:
+        return 'an empty entry'
+    if re.search(r'\s', entry):
+        return 'it has a space (it reads as a sentence, not a path)'
+    if entry.startswith(('/', '~')) or re.match(r'^[A-Za-z]:', entry):
+        return 'it is not relative'
+    if '\\' in entry or re.search(r'[`"\'();|<>]', entry):
+        return 'it has a character no path of a plan has'
+    if '..' in entry.split('/'):
+        return 'it has `..`'
+    return None
+
+
+def scope_of(node: dict) -> 'Scope | None':
+    """The write scope of a node as the engine can read it: its `write_scope` is a list separated by commas, each entry (with
+    backticks and spaces around it removed) a relative path or pattern; `nothing` or `none` is the empty scope. A value that does
+    not read so (prose, an absolute path, `..`, an empty entry, no value) gives None: the engine does not enforce that node's scope."""
+    value = (node.get('write_scope') or '').strip()
+    if value.rstrip('.').strip().lower() in NO_SCOPE:
+        return Scope([])
+    if not value:
+        return None
+    entries = []
+    for raw in value.split(','):
+        entry = raw.strip().strip('`').strip()
+        if scope_entry_fault(entry):
+            return None
+        while entry.startswith('./'):
+            entry = entry[2:]
+        if not entry:
+            return None
+        entries.append(entry)
+    return Scope(entries)
 
 
 def split_steps(text: str) -> list[str]:
@@ -348,10 +501,16 @@ def parse_nodes(plan: str, strict: bool = True, roles=None) -> list[dict]:
         if not head:
             continue
         node = {'id': head.group(1)}
+        open_field = None   # the field whose value goes on in the indented lines that follow it
         for line in block.splitlines()[1:]:
             found = re.match(r'- ([A-Za-z_ ]+?): (.*)$', line)
             if found and found.group(1) in FIELDS:
-                node[found.group(1)] = found.group(2).strip()
+                open_field = found.group(1)
+                node[open_field] = found.group(2).strip()
+            elif open_field and line.strip() and line[0] in ' \t':
+                node[open_field] += '\n' + line.strip()   # a continuation line: a paragraph of the same value
+            else:
+                open_field = None
         facts = resolve_kind(node, roles, strict)
         if strict and facts['fault']:
             raise SystemExit(facts['fault'])
@@ -382,6 +541,44 @@ def parse_nodes(plan: str, strict: bool = True, roles=None) -> list[dict]:
                                  f"(the format is {', '.join(STEPS_FILE_FORMATS)}; leave it out for one step per line)")
             if node.get('may_be_empty', 'yes').lower() not in ('yes', 'no'):
                 raise SystemExit(f"node {node['id']}: may_be_empty is {node['may_be_empty']!r}; write yes or no")
+            if node.get('freeze', 'yes').lower() not in ('yes', 'no'):
+                raise SystemExit(f"node {node['id']}: freeze is {node['freeze']!r}; write yes or no")
+            if node.get('freeze', '').lower() == 'yes' and kind != 'build':
+                raise SystemExit(f"node {node['id']}: freeze: yes belongs to a build node, and this node's kind is {kind!r}")
+            if 'fix_rounds' in node:
+                if kind not in ('review', 'acceptance'):
+                    raise SystemExit(f"node {node['id']}: fix_rounds belongs to a review or an acceptance node, and this node's "
+                                     f"kind is {kind!r}")
+                if not re.fullmatch(r'\d{1,2}', node['fix_rounds']) or int(node['fix_rounds']) > MAX_FIX_ROUNDS_FIELD:
+                    raise SystemExit(f"node {node['id']}: fix_rounds is {node['fix_rounds']!r}; write a whole number from 0 to "
+                                     f'{MAX_FIX_ROUNDS_FIELD}')
+            if 'fix_category' in node:
+                if kind not in ('review', 'acceptance'):
+                    raise SystemExit(f"node {node['id']}: fix_category belongs to a review or an acceptance node, and this node's "
+                                     f"kind is {kind!r}")
+                if node['fix_category'] not in FIX_CATEGORIES:
+                    raise SystemExit(f"node {node['id']}: fix_category is {node['fix_category']!r}; write one of "
+                                     f"{', '.join(FIX_CATEGORIES)}")
+            if 'replay' in node:
+                if kind != 'build':
+                    raise SystemExit(f"node {node['id']}: replay belongs to a build node, and this node's kind is {kind!r}")
+                if not REPLAY_VALUE.fullmatch(node['replay']):
+                    raise SystemExit(f"node {node['id']}: replay is {node['replay']!r}; write a commit id (full or short) or a "
+                                     'branch, tag or other ref name, with no spaces')
+            if 'answer_check' in node:
+                if kind != 'review':
+                    raise SystemExit(f"node {node['id']}: answer_check belongs to a review node, and this node's kind is {kind!r}")
+                check = node['answer_check'].split(None, 1)
+                if check != ['card-table'] and (len(check) != 2 or check[0] != 'test-map' or check[1].startswith('/') or '..' in check[1].split('/')):
+                    raise SystemExit(f"node {node['id']}: answer_check is {node['answer_check']!r}; write `test-map <folder>`, a folder of "
+                                     'the repository (the files of the tests the review reads), or `card-table` (the review of a task card)')
+            if 'exclusive' in node:
+                if kind not in ('script', 'acceptance'):
+                    raise SystemExit(f"node {node['id']}: exclusive belongs to a script or an acceptance node, and this node's "
+                                     f"kind is {kind!r}")
+                if not exclusive_names(node['exclusive']):
+                    raise SystemExit(f"node {node['id']}: exclusive is {node['exclusive']!r}; write names of letters, digits and "
+                                     'dashes, separated by commas')
         given_category = node.get('category')
         if script:
             node.setdefault('category', 'script')
@@ -409,9 +606,44 @@ def parse_nodes(plan: str, strict: bool = True, roles=None) -> list[dict]:
     if step_faults:
         raise SystemExit('\n'.join(step_faults))
     if strict:
-        ids = {node['id'] for node in nodes}
+        seen = set()
         for node in nodes:
-            unknown = [dep for dep in node['deps'] if dep not in ids]
+            if node['id'] in seen:
+                raise SystemExit(f"node {node['id']} is defined twice; every node needs its own id")
+            seen.add(node['id'])
+        for node in nodes:
+            unknown = [dep for dep in node['deps'] if dep not in seen]
             if unknown:
                 raise SystemExit(f"node {node['id']} depends on unknown nodes {unknown}")
+        cycle = dependency_cycle(nodes)
+        if cycle:
+            raise SystemExit(f"nodes {' -> '.join(cycle)} depend on each other in a cycle, so none of them could ever start")
     return nodes
+
+
+def dependency_cycle(nodes: list[dict]) -> list[str]:
+    """The ids of one dependency cycle in order, the first id repeated at the end (a -> b -> a); [] when there is none."""
+    deps = {node['id']: node['deps'] for node in nodes}
+    state: dict[str, int] = {}   # 1 on the path being walked, 2 finished
+    path: list[str] = []
+
+    def walk(start: str) -> list[str]:
+        state[start] = 1
+        path.append(start)
+        for dep in deps.get(start, []):
+            if state.get(dep) == 1:
+                return path[path.index(dep):] + [dep]
+            if dep not in state:
+                found = walk(dep)
+                if found:
+                    return found
+        state[start] = 2
+        path.pop()
+        return []
+
+    for node in nodes:
+        if node['id'] not in state:
+            found = walk(node['id'])
+            if found:
+                return found
+    return []

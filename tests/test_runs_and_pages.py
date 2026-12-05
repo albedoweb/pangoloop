@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -65,7 +66,7 @@ class Detach(unittest.TestCase):
         self.assertEqual((over['state'], over['verdict']), ('verified', 'verified'))
         with open(os.path.join(run, 'engine.log')) as handle:
             self.assertIn('verdict=verified', handle.read())
-        self.assertEqual([f for f in os.listdir(os.path.join(run, '..')) if f.startswith('.')], [], 'no early log is left')
+        self.assertEqual([f for f in os.listdir(os.path.join(run, '..')) if f.startswith('.') and f != '.slots'], [], 'no early log is left')
 
     def test_the_engine_survives_the_end_of_the_command_and_is_in_its_own_session(self):
         folder, env = h.make_project(self)
@@ -107,13 +108,16 @@ class Detach(unittest.TestCase):
         h.write_plan(folder, 'checks.md', h.SCRIPT_PLAN)
         done = h.pangoloop('run', 'checks', '--detach', '--view', cwd=folder, env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
+        name = re.search(r'^run: (\S+)', done.stdout, re.M).group(1)
+        # The detached engine goes on after the command: the folder is deleted only when the run is over, or the engine is still
+        # writing into it (an unexplained "Directory not empty" at the cleanup). It runs first: cleanups run last-in first-out.
+        self.addCleanup(h.wait_until_over, folder, env, name)
         record = h.read_json(os.path.join(folder, '.pangoloop', 'view.json'))
         self.assertEqual(sorted(record), ['pid', 'port', 'process_started', 'project', 'started', 'url'])
         self.assertIn(f"page: http://127.0.0.1:{record['port']}/?run=", done.stdout)
         status, page = h.fetch(record['url'])
         self.assertEqual(status, 200)
         self.assertIn('<html', page)
-        name = re.search(r'^run: (\S+)', done.stdout, re.M).group(1)
         self.assertEqual(h.run_state(folder, env, name)['page'], record['url'])
         self.assertEqual(h.run_state(folder, env)['page'], record['url'])
         listed = json.loads(h.fetch(record['url'] + 'api/runs')[1])['runs']
@@ -152,6 +156,38 @@ class Detach(unittest.TestCase):
         process.wait(timeout=10)
         self.assertFalse(os.path.exists(path))
 
+    def test_a_signal_right_after_the_record_is_written_still_removes_it(self):
+        # The window is made certain, with no sleep: the page's own write of the record sends SIGTERM to its process at once.
+        folder, env = h.make_project(self)
+        script = ('import os, signal, sys\n'
+                  'from pangoloop import view, viewfile\n'
+                  'real = viewfile.write\n'
+                  'def write_then_signal(root, port):\n'
+                  '    data = real(root, port)\n'
+                  '    os.kill(os.getpid(), signal.SIGTERM)\n'
+                  '    return data\n'
+                  'viewfile.write = write_then_signal\n'
+                  'view.NOTIFY = False\n'
+                  'sys.exit(view.main(["--port", "0"]))\n')
+        done = subprocess.run([sys.executable, '-c', script], cwd=folder, env=dict(env, PANGOLOOP_PROJECT=os.path.realpath(folder)),
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(os.path.exists(os.path.join(folder, '.pangoloop', 'view.json')))
+
+
+def free_ports(count):
+    """`count` different ports that were free a moment ago (all bound at once, then released)."""
+    held = []
+    try:
+        for _ in range(count):
+            sock = socket.socket()
+            sock.bind(('127.0.0.1', 0))
+            held.append(sock)
+        return [sock.getsockname()[1] for sock in held]
+    finally:
+        for sock in held:
+            sock.close()
+
 
 class Ports(unittest.TestCase):
     def test_the_given_port_wins_then_the_configurations_then_the_first_free_one(self):
@@ -160,19 +196,20 @@ class Ports(unittest.TestCase):
                                  's.bind(("127.0.0.1", 0)); print(s.getsockname()[1], flush=True); time.sleep(60)'],
                                 stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (busy.kill(), busy.wait(), busy.stdout.close()))
-        taken = int(busy.stdout.readline())
-        process, line = start_view(self, folder, env, '--port', str(taken + 1))
-        self.assertEqual(line, f'http://127.0.0.1:{taken + 1}/')
+        int(busy.stdout.readline())   # a port some other process holds
+        given, configured = free_ports(2)   # ports checked to be free now, not guessed from a neighbour of a taken one
+        process, line = start_view(self, folder, env, '--port', str(given))
+        self.assertEqual(line, f'http://127.0.0.1:{given}/')
         process.terminate()
         process.wait(timeout=10)
         with open(os.path.join(folder, 'pangoloop.toml'), 'a') as handle:
-            handle.write(f'\n[view]\nport = {taken + 2}\n')
+            handle.write(f'\n[view]\nport = {configured}\n')
         process, line = start_view(self, folder, env)
-        self.assertEqual(line, f'http://127.0.0.1:{taken + 2}/', 'the configuration\'s port')
+        self.assertEqual(line, f'http://127.0.0.1:{configured}/', 'the configuration\'s port')
         process.terminate()
         process.wait(timeout=10)
         with open(os.path.join(folder, 'pangoloop.toml')) as handle:
-            text = handle.read().replace(f'port = {taken + 2}', '# port')
+            text = handle.read().replace(f'port = {configured}', '# port')
         with open(os.path.join(folder, 'pangoloop.toml'), 'w') as handle:
             handle.write(text)
         process, line = start_view(self, folder, env)
@@ -225,9 +262,13 @@ class Status(unittest.TestCase):
         h.write_plan(folder, 'checks.md', h.SCRIPT_PLAN)
         self.assertEqual(h.pangoloop('run', 'checks', '--name', 'one', cwd=folder, env=env).returncode, 0)
         data = h.run_state(folder, env, 'one')
-        self.assertEqual(sorted(data), ['branch', 'cost', 'ended', 'folder', 'name', 'nodes', 'page', 'plan', 'repo', 'requests',
-                                        'reviews', 'runner', 'started', 'state', 'verdict', 'waiting_for'])
-        self.assertEqual((data['name'], data['state'], data['runner'], data['branch']), ('one', 'verified', 'claude-code', 'main'))
+        self.assertEqual(sorted(data), ['branch', 'cost', 'ended', 'folder', 'isolated', 'landed', 'name', 'nodes', 'page', 'plan',
+                                        'repo', 'requests', 'result_branch', 'result_commit', 'reviews', 'runner', 'slot', 'started',
+                                        'state', 'verdict', 'waited_seconds', 'waiting_for', 'workspace'])
+        self.assertEqual((data['name'], data['state'], data['runner']), ('one', 'verified', 'claude-code'))
+        self.assertEqual((data['isolated'], data['branch'], data['result_branch']),
+                         (True, 'pangoloop/one/result', 'pangoloop/one/result'),
+                         "the short form is isolated: the run's branch is its result branch")
         self.assertEqual([sorted(n) for n in data['nodes']],
                          [['depends_on', 'id', 'kind', 'label', 'role', 'state', 'workers']] * 2)
         self.assertEqual([(n['id'], n['kind'], n['state'], n['depends_on']) for n in data['nodes']],

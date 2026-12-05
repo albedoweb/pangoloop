@@ -1,4 +1,4 @@
-"""Step 5 (November 18, 2026), the first items of the plan: rulings travel (A), a closing line that is not a request
+"""Written on November 18, 2026: rulings travel (A), a closing line that is not a request
 (B), a request names who asked (C), preflight warns about what a reader cannot read (D), small things (E).
 
 Everything runs on stubs and fake run folders; the regression test of A reads copies of the request files of an invented
@@ -23,7 +23,7 @@ from pangoloop import preflight, rulings
 from pangoloop import requests as rq
 from pangoloop.runners import RunResult
 
-STAGED_RUN = os.path.join(support.ROOT, 'tests', 'fixtures', 'staged_run')   # an invented run with the shape of a real one
+STAGED_RUN = os.path.join(support.ROOT, 'tests', 'fixtures', 'staged_run')   # an invented run
 CLOSING_LINE = 'NEEDS COORDINATOR: none — part C is complete and verified.'
 
 
@@ -311,9 +311,9 @@ class StagedRun(unittest.TestCase):
         self.assertEqual(len([n for n in os.listdir(f'{self.folder}/human') if n.endswith('.json')]), 7)
         found = rulings.from_requests(self.folder)
         ids = [item['id'] for item in found]
-        self.assertNotIn('styles-1', ids, 'its question was `none — part C is complete and verified.`')
-        self.assertEqual(sorted(ids), sorted(['fixture-1', 'play-1', 'exports-1', 'review-1', 'review-2', 'acceptance-final-1']))
-        self.assertEqual(ids, ['fixture-1', 'play-1', 'exports-1', 'review-1', 'review-2', 'acceptance-final-1'],
+        self.assertNotIn('parser-1', ids, 'its question was `none — part C is complete and verified.`')
+        self.assertEqual(sorted(ids), sorted(['fixture-1', 'memory-1', 'exports-1', 'review-1', 'review-2', 'acceptance-final-1']))
+        self.assertEqual(ids, ['fixture-1', 'memory-1', 'exports-1', 'review-1', 'review-2', 'acceptance-final-1'],
                          'in the order they were answered')
         written = rulings.rebuild(self.folder)
         self.assertEqual([item['id'] for item in written], ids)
@@ -336,7 +336,7 @@ class StagedRun(unittest.TestCase):
 
 
 class ClosingLineThatIsNotARequest(unittest.TestCase):
-    def test_the_exact_line_of_the_real_run_is_ignored(self):
+    def test_the_exact_closing_line_of_a_worker_is_ignored(self):
         answer = 'All done.\n\n' + CLOSING_LINE
         self.assertIsNone(planmod.find_request(answer))
         self.assertEqual(planmod.ignored_request(answer), '—'.join(['none ', ' part C is complete and verified.']))

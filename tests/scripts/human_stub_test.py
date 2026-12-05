@@ -63,7 +63,7 @@ def make_repo():
 def node(node_id, role='build', deps='none', task=None):
     category = 'review' if role == 'review' else 'deep'
     return (f'### {node_id}\n- label: {node_id}\n- category: {category}\n- role: {role}\n- depends_on: {deps}\n'
-            f'- write_scope: x\n- TASK: {task or "do " + node_id}\n- DELIVERABLE: d\n- SCOPE: s\n- VERIFY: v\n'
+            f'- write_scope: **\n- TASK: {task or "do " + node_id}\n- DELIVERABLE: d\n- SCOPE: s\n- VERIFY: v\n'
             f'- STOP WHEN: w\n')
 
 
@@ -174,7 +174,7 @@ assert order.index('c') < order.index('b') and order.index('d') > order.index('b
 base_prompt = a_calls[0]['prompt']
 assert 'NEEDS HUMAN: <what and why>' in base_prompt
 second = a_calls[1]['prompt']
-head, _, tail = base_prompt.partition('\n\n')   # step 5: the rulings of the run go after the first paragraph
+head, _, tail = base_prompt.partition('\n\n')   # the rulings of the run go after the first paragraph
 assert second.startswith(head) and tail in second, 'the usual prompt, with the rulings section after its first paragraph'
 assert 'the registry login expired; please log in and say when done.' in second
 assert "in the human's own words" in second and '<<<HUMAN\nDone: logged in.\nUse the work account.\nHUMAN>>>' in second
@@ -216,7 +216,8 @@ run, verdict, calls, written, result = play(
     sg, plan, repo, lambda n, p, c, calls: 'NEEDS HUMAN: which one?' if n == 'x' else None, lambda *a: None, 'limit')
 print('3. verdict:', verdict, f'after {time.time() - began:.1f}s')
 assert verdict == 'no_answer_from_human' and not seen(calls, 'y'), (verdict, run.status)
-assert json.load(open(f'{run.out}/human/x-1.json'))['state'] == 'no answer'
+asked = json.load(open(f'{run.out}/human/x-1.json'))   # the request stays open: an answer can still come, and a resume reads it
+assert asked['state'] == 'open' and asked.get('no_answer_at'), asked
 assert time.time() - began < 10
 
 # ---------------------------------------------------------------- 4. a reviewer may ask

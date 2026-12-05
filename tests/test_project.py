@@ -124,11 +124,46 @@ class Init(unittest.TestCase):
         self.assertIn('pangoloop run <plan> --detach --view', done.stdout)
         self.assertIn('placeholders', done.stdout, 'the routes of the default preset are placeholders and it says so')
 
+    def test_the_commented_tables_of_the_generated_file_match_the_code(self):
+        """Every table the file shows as a comment names real keys, and the defaults it writes are the code's."""
+        from pangoloop import costs
+        folder = self.folder()
+        self.assertEqual(self.init(folder).returncode, 0)
+        path = os.path.join(folder, 'pangoloop.toml')
+        loaded = config.load({'PANGOLOOP_CONFIG': path}, folder)   # loads with no fault, and the comments change nothing
+        self.assertEqual((loaded.paths, loaded.env, loaded.prices), ({}, {}, {}))
+        tables: dict[str, dict] = {}
+        current = None
+        for line in open(path).read().splitlines():
+            header = re.fullmatch(r'# \[(\w+)\]', line)
+            if header:
+                current = tables.setdefault(header.group(1), {})
+            elif current is not None and re.match(r'# ("?[\w-]+"?) = ', line):
+                current.update(tomllib.loads(line[2:]))
+            elif not line.startswith('#'):
+                current = None
+        for name in ('paths', 'view', 'tasks', 'queue', 'prices', 'env'):
+            self.assertTrue(tables.get(name), f'the file shows a commented [{name}] with keys')
+        self.assertEqual(set(tables['paths']), set(config.PATH_KEYS) | {config.TREES_EXCLUDE_KEY})
+        for key in ('runs', 'plans', 'roles', 'templates', 'queue'):
+            self.assertEqual(tables['paths'][key], f'{project.STATE_FOLDER}/{key}', key)
+        self.assertEqual(tables['view'], {'port': 5420})
+        self.assertLessEqual(set(tables['tasks']), set(config.TASKS_KEYS))
+        self.assertTrue({'new_tests', 'tests_compile_on_base'} <= set(tables['tasks']), 'the new settings are shown')
+        self.assertEqual(tables['tasks']['tests_compile_on_base'], 'must-pass', 'the default')
+        self.assertLessEqual(set(tables['queue']), set(config.QUEUE_DEFAULTS))
+        for key, value in tables['queue'].items():
+            self.assertEqual(value, config.QUEUE_DEFAULTS[key], key)
+        self.assertEqual(set(next(iter(tables['prices'].values()))), set(costs.TOKEN_KINDS))
+        for value in tables['env'].values():
+            for word in re.findall(r'\{(\w+)\}', value):
+                self.assertIn(word, config.ENV_PLACEHOLDERS)
+
     def test_runs_are_ignored_by_git_and_plans_and_roles_are_not(self):
         folder = self.folder()
         self.assertEqual(self.init(folder).returncode, 0)
         with open(os.path.join(folder, '.gitignore')) as handle:
-            self.assertEqual(handle.read(), '.pangoloop/runs/\n.pangoloop/view.json\n.pangoloop/view.log\n')
+            self.assertEqual(handle.read(), '.pangoloop/runs/\n.pangoloop/queue/\n.pangoloop/view.json\n.pangoloop/view.log\n.pangoloop/isolation.json\n.pangoloop/isolation.json.lock\n.pangoloop/canary/\n')
         status = h.git(folder, 'status', '--short', '--untracked-files=all')
         self.assertNotIn('.pangoloop/runs', status)
         self.assertIn('.pangoloop/plans/README.md', status)
@@ -144,7 +179,7 @@ class Init(unittest.TestCase):
         self.init(folder)
         self.init(folder, '--force')
         with open(os.path.join(folder, '.gitignore')) as handle:
-            self.assertEqual(handle.read(), 'node_modules\n.pangoloop/runs/\n.pangoloop/view.json\n.pangoloop/view.log\n')
+            self.assertEqual(handle.read(), 'node_modules\n.pangoloop/runs/\n.pangoloop/queue/\n.pangoloop/view.json\n.pangoloop/view.log\n.pangoloop/isolation.json\n.pangoloop/isolation.json.lock\n.pangoloop/canary/\n')
 
     def test_an_existing_ignore_of_the_state_folder_is_enough(self):
         folder = self.folder()
@@ -267,14 +302,14 @@ class ShortRun(unittest.TestCase):
         self.assertTrue(state['node_worktrees'], 'the short form sets SG_NODE_WORKTREES')
         self.assertIn('verdict=verified', done.stdout)
 
-    def test_a_plan_can_be_run_again_in_the_project_and_the_old_node_branch_is_kept(self):
+    def test_a_plan_can_be_run_again_in_the_project_and_each_run_keeps_its_own_node_branch(self):
         folder, env = h.make_project(self)
         h.write_plan(folder, 'checks.md', h.SCRIPT_PLAN)
         for name in ('first', 'second', 'third'):
             done = h.pangoloop('run', 'checks', '--name', name, cwd=folder, env=env)
             self.assertEqual(done.returncode, 0, name + done.stdout + done.stderr)
-        branches = h.git(folder, 'branch', '--list', 'sg/*').split()
-        self.assertEqual(sorted(branches), ['sg/one', 'sg/one-earlier-1', 'sg/one-earlier-2'])
+        branches = h.git(folder, 'branch', '--list', 'pangoloop/*/n/*').replace('*', '').split()
+        self.assertEqual(sorted(branches), ['pangoloop/first/n/one', 'pangoloop/second/n/one', 'pangoloop/third/n/one'])
 
     def test_run_from_a_subfolder_with_a_file_name_and_a_name_option(self):
         folder, env = h.make_project(self)
@@ -325,7 +360,7 @@ class ShortRun(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(os.listdir(tmp), [], 'nothing was written to the temporary folder')
         self.assertEqual(set(os.listdir(os.path.dirname(folder))), before, 'nothing beside the project folder')
-        self.assertEqual(sorted(os.listdir(os.path.join(folder, '.pangoloop'))), ['plans', 'roles', 'runs'])
+        self.assertEqual(sorted(os.listdir(os.path.join(folder, '.pangoloop'))), ['plans', 'roles', 'runs', 'templates'])
 
 
 def setUpModule():

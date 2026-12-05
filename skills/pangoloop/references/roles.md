@@ -19,7 +19,7 @@ A node says two different things, and the plan keeps them apart.
 ## The roles `pangoloop init` copies
 
 `pangoloop roles` lists the project's roles (name, kinds, category, description); `pangoloop roles show <name>` prints one. Read the
-role before you use it. The seven examples are short and plain, in one author's voice, and not measured; the project may have
+role before you use it. The ten examples are short and plain, in one author's voice, and not measured; the project may have
 changed them or added others.
 
 | role | kind | what it is |
@@ -31,11 +31,14 @@ changed them or added others.
 | `reviewer` | review | reads the whole change for correctness against the task statement (category `review`) |
 | `security-reviewer` | review | reads the change as someone who wants to misuse it (category `review`) |
 | `simplicity-reviewer` | review | reads the change for what can be left out (category `review`) |
+| `hidden-test-writer` | build | writes the hidden tests of a task in a folder the coder never sees (category `review`) |
+| `reader` | review | the text of the readers of `task read` and `preflight`, not of a plan node; a project's own `reader.md` replaces it, the engine appends its contract (`COUNT:` first line, `VERDICT: RETURN`) |
+| `merger` | build | joins two lines of work that conflict and adds nothing new |
 
 Choose by the node's work: `coder` for most build nodes; `test-writer` for a node that only adds tests (it keeps tests and code in
 different hands, which is the point); `interface-builder` only where a screen must be looked at; `reviewer` for the review; add
 `security-reviewer` or `simplicity-reviewer` as a second review node only when the work warrants it. A `baseline` node takes a
-build role (`coder`).
+build role (`coder`). `hidden-test-writer` and `merger` belong to the stages of `pangoloop task`; do not use them in a plan you write by hand.
 
 ## Adding a role
 
@@ -52,7 +55,7 @@ You are ... what you must do, what you must not do, what your handoff holds, and
 
 The header lines are `kind:` (`build`, `review`, or `build, review`), `category:` (optional: the route that selects the model) and
 `description:`. Nothing else goes in the header (a tool list or a limit is a fault). The prompt may use `{{REPO}}` and `{{BRANCH}}`.
-A role never carries the verdict format of a review: the engine adds it. A role file that is broken stops only a plan that names
+A role never carries the verdict format of a review: the engine adds it (the last `VERDICT:` line is the verdict; a PASS with a `FINDING` line is refused; a review node with `answer_check: card-table` also gets the table of `CARD:` lines). A role file that is broken stops only a plan that names
 it. A role named in a plan that has no file stops the run before it starts (exit 2) with a sentence that lists the roles it found.
 Commit the file with the plan.
 

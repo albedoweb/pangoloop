@@ -1,5 +1,6 @@
 # The test suite of Pangoloop: standard library only, no secrets, no network step after the checkout.
-# Added November 20, 2026 by Claude for the day this repository is hosted; it has not run on GitHub yet.
+# Runs the whole suite on Linux for each Python version that pyproject.toml allows and this file lists.
+# A runner has fewer cores than a development machine, so the files run four at a time and the limit is generous.
 name: tests
 
 on:
@@ -18,7 +19,7 @@ jobs:
   unittest:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -37,4 +38,4 @@ jobs:
           ps --version
           pgrep --version
       - name: Run the suite
-        run: python -m unittest discover -s tests
+        run: python scripts/test.py --jobs 4

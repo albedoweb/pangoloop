@@ -15,7 +15,8 @@ os.environ['PANGOLOOP_CONFIG'] = os.path.join(ROOT, 'tests', 'fixtures', 'routes
 
 # Variables that change what the engine, the viewer or the runner do; a test never inherits them.
 CONTROL_VARIABLES = ('PANGOLOOP_RUNS', 'PANGOLOOP_RUNNER', 'PANGOLOOP_CONFIG', 'PANGOLOOP_CLAUDE_COMMAND',
-                     'PANGOLOOP_MAX_COST_USD', 'PANGOLOOP_COORDINATOR_WAIT_SECONDS', 'PANGOLOOP_RULINGS_CHARS',
+                     'PANGOLOOP_MAX_COST_USD', 'PANGOLOOP_ISOLATED', 'PANGOLOOP_TREES', 'PANGOLOOP_ENFORCE_SCOPE', 'PANGOLOOP_COORDINATOR_WAIT_SECONDS', 'PANGOLOOP_REQUEST_RETRIES', 'PANGOLOOP_RULINGS_CHARS',
+                     'PANGOLOOP_START_GAP_SECONDS', 'PANGOLOOP_HUMAN_POLL_SECONDS', 'PANGOLOOP_KILL_GRACE_SECONDS',
                      'RUN_VIEW_RUNS', 'RUN_VIEW_REPORTS', 'RUN_VIEW_NOTIFY', 'SG_HUMAN_NOTIFY')
 
 
@@ -23,6 +24,8 @@ def clean_environment(**extra: str) -> dict:
     env = {key: value for key, value in os.environ.items()
            if key not in CONTROL_VARIABLES and not key.startswith('SG_')}
     env['PYTHONPATH'] = ROOT + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    env.update(PANGOLOOP_HUMAN_POLL_SECONDS='0.05', PANGOLOOP_KILL_GRACE_SECONDS='0.2')   # the engine's own waits are not what a test is about
+    env['PANGOLOOP_START_GAP_SECONDS'] = '0'   # the pause between two session starts is the engine's, not what a test is about
     env.update(extra)
     # the routes of a run are placeholders until a file names them: give the stand-in runs one, unless the test brings its own
     fixture = 'routes-claude.toml' if env.get('PANGOLOOP_RUNNER') == 'claude-code' else 'routes-hermes.toml'
@@ -70,3 +73,25 @@ def quiet_resource_warnings() -> None:
     """For setUpModule: the engine reads small files with a bare open(); its ResourceWarnings are noise in a test run."""
     import warnings
     warnings.simplefilter('ignore', ResourceWarning)
+
+
+def public_document(*parts: str) -> str:
+    """A public document, from the development checkout (scripts/public/...) or from the public tree (the same path at the root);
+    the test skips when this tree has neither."""
+    import unittest
+    for base in (os.path.join('scripts', 'public'), ''):
+        path = os.path.join(ROOT, base, *parts)
+        if os.path.isfile(path):
+            with open(path) as handle:
+                return handle.read()
+    raise unittest.SkipTest(f"{'/'.join(parts)} is not in this tree")
+
+
+def private_document(*parts: str) -> str:
+    """A document that only the development checkout has (it is not exported); the test skips in the public tree."""
+    import unittest
+    path = os.path.join(ROOT, *parts)
+    if not os.path.isfile(path):
+        raise unittest.SkipTest(f"{'/'.join(parts)} is not in this tree")
+    with open(path) as handle:
+        return handle.read()

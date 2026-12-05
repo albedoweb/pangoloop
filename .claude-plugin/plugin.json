@@ -1,6 +1,6 @@
 {
   "name": "pangoloop",
-  "version": "0.1.0",
+  "version": "0.3.17",
   "description": "Lets your coding agent run a piece of work as a graph of coding-agent nodes with the pangoloop command: parallel parts in their own git worktrees, scripted checks, an independent review, and a local page of the run.",
   "author": {
     "name": "albedoweb"

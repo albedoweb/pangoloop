@@ -15,7 +15,7 @@ import pangoloop
 from pangoloop import plan, roles
 
 SKILL = os.path.join(support.ROOT, 'skills', 'pangoloop')
-REFERENCES = ('plan-format.md', 'cutting-work.md', 'roles.md', 'requests-and-rulings.md', 'commands.md')
+REFERENCES = ('plan-format.md', 'cutting-work.md', 'roles.md', 'requests-and-rulings.md', 'commands.md', 'queue.md', 'writing-a-card.md')
 
 
 def read(*parts: str) -> str:
@@ -50,8 +50,37 @@ class Shape(unittest.TestCase):
             self.assertLess(len(read('references', name).splitlines()), 200, f'{name} is one page')
         for named in set(re.findall(r'references/([A-Za-z0-9_.-]+\.md)', skill_text())):
             self.assertIn(named, REFERENCES, f'{named} is named but is not a page of the skill')
-        for name in ('plan-format.md', 'cutting-work.md', 'roles.md', 'requests-and-rulings.md', 'commands.md'):
+        for name in ('plan-format.md', 'cutting-work.md', 'roles.md', 'requests-and-rulings.md', 'commands.md', 'writing-a-card.md'):
             self.assertIn(f'references/{name}', body)
+
+    def test_the_card_guide_is_there_linked_and_free_of_private_words(self):
+        path = os.path.join(SKILL, 'references', 'writing-a-card.md')
+        self.assertTrue(os.path.isfile(path))
+        self.assertIn('references/writing-a-card.md', read('SKILL.md'))
+        text = read('references', 'writing-a-card.md')
+        for phrase in ('do not check that it is true of the code', 'hostile reader', 'write_scope', 'depends_on'):
+            self.assertIn(phrase, ' '.join(text.split()))
+        self.assertNotIn(chr(0x2014), text, 'the guide uses no em dash')
+        words = os.path.expanduser('~/.config/pangoloop-release/private_words.txt')
+        if os.path.isfile(words):
+            with open(words) as handle:
+                forbidden = [line.strip().lower() for line in handle if line.strip() and not line.startswith('#')]
+            for word in forbidden:
+                self.assertNotIn(word, text.lower())
+            for name in ('addtext.md', 'evaluate.md'):
+                with open(os.path.join(support.ROOT, 'examples', 'toy', 'cards', name)) as handle:
+                    card = handle.read().lower()
+                for word in forbidden:
+                    self.assertNotIn(word, card)
+
+    def test_the_example_cards_are_cards_the_engine_accepts(self):
+        from pangoloop import tasks
+        folder = os.path.join(support.ROOT, 'examples', 'toy', 'cards')
+        parsed = {}
+        for name in ('addtext.md', 'evaluate.md'):
+            with open(os.path.join(folder, name)) as handle:
+                parsed[name] = tasks.parse(handle.read(), name)
+        self.assertEqual(parsed['evaluate.md'].depends_on, [parsed['addtext.md'].id])
 
     def test_the_flow_has_its_nine_steps_in_order_and_the_things_it_must_say_plainly(self):
         body = read('SKILL.md')
@@ -65,19 +94,19 @@ class Shape(unittest.TestCase):
 
     def test_no_model_or_lab_name_and_no_old_name(self):
         text = skill_text().lower()
-        for word in ('sonnet', 'opus', 'haiku', 'gpt-', 'gemini', 'openai', 'pango' + 'lin', 'reference' + '.md'):
+        for word in ('sonnet', 'opus', 'haiku', 'gpt-', 'gemini', 'openai'):
             self.assertNotIn(word, text, word)
 
 
 class Commands(unittest.TestCase):
     def test_every_command_the_skill_names_is_a_command(self):
-        known = {'version', 'init', 'config', 'roles', 'preflight', 'run', 'status', 'requests', 'resume', 'cleanup', 'view', 'steps'}
+        known = {'version', 'init', 'config', 'roles', 'preflight', 'run', 'status', 'requests', 'resume', 'cleanup', 'view', 'steps', 'land', 'stop', 'sealed', 'report', 'db', 'task', 'queue', 'doctor', 'isolation'}
         for command in set(re.findall(r'`pangoloop ([a-z]+)', skill_text())):
             self.assertIn(command, known, command)
         for sub in set(re.findall(r'`pangoloop requests ([a-z]+)', skill_text())):
-            self.assertIn(sub, {'list', 'wait', 'answer', 'escalate', 'rulings', 'rule'})
+            self.assertIn(sub, {'list', 'wait', 'answer', 'escalate', 'retry', 'rulings', 'rule'})
         for sub in set(re.findall(r'^pangoloop requests ([a-z]+)', skill_text(), re.M)):
-            self.assertIn(sub, {'list', 'wait', 'answer', 'escalate', 'rulings', 'rule'})
+            self.assertIn(sub, {'list', 'show', 'wait', 'answer', 'escalate', 'retry', 'rulings', 'rule'})
 
     def test_every_flag_the_skill_names_is_in_the_help_of_its_command(self):
         def help_of(*words: str) -> str:

@@ -11,9 +11,9 @@ import support
 FIXTURES = os.path.join(support.ROOT, 'tests', 'fixtures', 'view_acceptance')
 
 # Output ends in the shape real runs print (the numbers are invented).
-VITEST_FAILED = ' Test Files  1 failed | 5 passed (6)\n      Tests  1 failed | 78 passed (79)\n   Start at  15:27:50\n'
-VITEST_OK = ' Test Files  128 passed (128)\n      Tests  1299 passed (1299)\n   Start at  15:27:50\n'
-PLAYWRIGHT_OK = '[26/26] [chromium] › tests/golden/level.spec.ts:121:1 › level l\n  26 passed (1.2m)\n'
+VITEST_FAILED = ' Test Files  1 failed | 5 passed (6)\n      Tests  1 failed | 59 passed (60)\n   Start at  15:27:50\n'
+VITEST_OK = ' Test Files  96 passed (96)\n      Tests  1204 passed (1204)\n   Start at  15:27:50\n'
+PLAYWRIGHT_OK = '[22/22] [chromium] › tests/visual/page.spec.ts:121:1 › page l\n  22 passed (1.2m)\n'
 
 
 def fixture(name):
@@ -24,14 +24,14 @@ def fixture(name):
 class Patterns(unittest.TestCase):
     def test_vitest(self):
         from pangoloop import view
-        self.assertEqual(view.parse_vitest(VITEST_OK), {'passed': 1299, 'failed': 0})
-        self.assertEqual(view.parse_vitest(VITEST_FAILED), {'passed': 78, 'failed': 1})
+        self.assertEqual(view.parse_vitest(VITEST_OK), {'passed': 1204, 'failed': 0})
+        self.assertEqual(view.parse_vitest(VITEST_FAILED), {'passed': 59, 'failed': 1})
         self.assertIsNone(view.parse_vitest(PLAYWRIGHT_OK))
         self.assertIsNone(view.parse_vitest(None))
 
     def test_playwright(self):
         from pangoloop import view
-        self.assertEqual(view.parse_playwright(PLAYWRIGHT_OK), {'passed': 26, 'failed': 0, 'flaky': 0})
+        self.assertEqual(view.parse_playwright(PLAYWRIGHT_OK), {'passed': 22, 'failed': 0, 'flaky': 0})
         tail = fixture('acceptance-final-0.json')['failures'][0][2]
         self.assertEqual(view.parse_playwright(tail), {'passed': 12, 'failed': 1, 'flaky': 0})
         self.assertEqual(view.parse_playwright('  2 flaky\n  9 passed (1m)\n'), {'passed': 9, 'failed': 0, 'flaky': 2})
@@ -45,7 +45,7 @@ class Patterns(unittest.TestCase):
     def test_labels_are_derived_from_the_command(self):
         from pangoloop import view
         for command, expected in (('npm test', ('tests', 'runner')), ('npx playwright test tests/smoke', ('smoke', 'runner')),
-                                  ('npx playwright test -c playwright.golden.config.ts', ('golden', 'runner')),
+                                  ('npx playwright test -c playwright.visual.config.ts', ('visual', 'runner')),
                                   ('npx playwright test', ('browser', 'runner')), ('npm run lint', ('lint', 'check')),
                                   ('node scripts/check-boundaries.mjs', ('check-boundaries.mjs', 'check')),
                                   ('python3 -m unittest discover', ('tests', 'runner'))):
@@ -178,13 +178,13 @@ class Facts(unittest.TestCase):
         with open(os.path.join(self.runs, name, 'result.json'), 'w') as handle:
             json.dump({'verdict': 'verified', 'nodes': {}, 'workers': [], 'review_verdicts': ['CHANGES REQUESTED', 'CHANGES REQUESTED', 'PASS']}, handle)
         tests = self.facts(name)['tests']
-        self.assertEqual(tests['text'], 'tests ✓ · smoke ✓ · golden ✓ · 7 checks ✓ · 2nd round · review: 2 returns, then pass')
+        self.assertEqual(tests['text'], 'tests ✓ · smoke ✓ · visual ✓ · 7 checks ✓ · 2nd round · review: 2 returns, then pass')
         self.assertEqual(tests['rounds'], 2)
         self.assertTrue(tests['ok'])
         # the first round alone: the failed command first, with its counts from the stored output end
         os.remove(os.path.join(self.runs, name, 'acceptance-acceptance-final-1.json'))
         first = self.view.acceptance_summary(os.path.join(self.runs, name), ['PASS'])
-        self.assertEqual(first['text'], 'smoke ✗ 1 failed, 12 passed · tests ✓ · golden ✓ · 7 checks ✓ · review: pass')
+        self.assertEqual(first['text'], 'smoke ✗ 1 failed, 12 passed · tests ✓ · visual ✓ · 7 checks ✓ · review: pass')
         self.assertFalse(first['ok'])
 
     def test_nothing_stored_shows_nothing(self):
@@ -193,11 +193,11 @@ class Facts(unittest.TestCase):
     def test_counts_when_the_output_is_stored_for_a_passing_command(self):
         name = self.make()
         entry = {'entry': {'node': 'acc', 'round': 0, 'commands': [{'command': 'npm test', 'exit': 0, 'seconds': 1, 'tail': '\x1b[1m' + VITEST_OK},
-                                                                   {'command': 'npx playwright test -c playwright.golden.config.ts', 'exit': 0, 'seconds': 1, 'output': PLAYWRIGHT_OK},
+                                                                   {'command': 'npx playwright test -c playwright.visual.config.ts', 'exit': 0, 'seconds': 1, 'output': PLAYWRIGHT_OK},
                                                                    {'command': 'npm run lint', 'exit': 0, 'seconds': 1}]}, 'failures': []}
         with open(os.path.join(self.runs, name, 'acceptance-acc-0.json'), 'w') as handle:
             json.dump(entry, handle)
-        self.assertEqual(self.facts(name)['tests']['text'], 'tests 1,299 ✓ · golden 26 ✓ · 1 check ✓')
+        self.assertEqual(self.facts(name)['tests']['text'], 'tests 1,204 ✓ · visual 22 ✓ · 1 check ✓')
 
     def test_a_failed_command_without_a_count(self):
         name = self.make()
@@ -234,7 +234,7 @@ class Engine(unittest.TestCase):
         home = support.temp_dir(self)
         repo = helpers.make_repo(home, files={'a.txt': '1'})
         sg = engine_stub.engine(self, home)
-        big = "python3 -c \"print('x' * 5000); print('      Tests  1299 passed (1299)')\""
+        big = "python3 -c \"print('x' * 5000); print('      Tests  1204 passed (1204)')\""
         path = helpers.write_plan(home, helpers.node_text('a'),
                                   helpers.node_text('acc', 'acceptance', 'a', VERIFY=f"run `{big}` and `echo fine` and `false`"))
         cls = engine_stub.stub_class(sg, None)
@@ -245,12 +245,12 @@ class Engine(unittest.TestCase):
             record = json.load(handle)
         commands = record['entry']['commands']
         self.assertEqual([c['exit'] for c in commands], [0, 0, 1])
-        self.assertTrue(commands[0]['tail'].endswith('Tests  1299 passed (1299)\n'))
+        self.assertTrue(commands[0]['tail'].endswith('Tests  1204 passed (1204)\n'))
         self.assertEqual(len(commands[0]['tail']), 2000)
         self.assertEqual(commands[1]['tail'], 'fine\n')
         self.assertEqual(record['failures'][0][0], 'false')   # the repair prompts keep reading `failures`
         from pangoloop import view
-        self.assertEqual(view.command_counts(commands[0]['command'], commands[0]['tail']), {'passed': 1299, 'failed': 0})
+        self.assertEqual(view.command_counts(commands[0]['command'], commands[0]['tail']), {'passed': 1204, 'failed': 0})
         self.assertLess(len(json.dumps(record['entry'])), 20000)
 
 

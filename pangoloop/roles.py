@@ -25,7 +25,9 @@ and before the node's contract lines (TASK, DELIVERABLE, SCOPE, VERIFY, STOP WHE
     <the prompt, with {{REPO}} and {{BRANCH}} filled as in the plan: the folder the node works in and its branch>
 
 and, for a node of kind `review`, after it the engine's own paragraph (`REVIEW_CONTRACT`): the closing line `VERDICT: PASS` or
-`VERDICT: CHANGES REQUESTED` and the `FINDING <n>:` lines, which is what the engine reads a verdict from. That paragraph is not in
+`VERDICT: CHANGES REQUESTED` and the `FINDING <n>:` lines, which is what the engine reads a verdict from (the last `VERDICT:` line counts; a
+PASS that has a FINDING line is refused). For a node with `answer_check: card-table`, the review of a task card, a second paragraph asks for
+a table of `CARD:` lines before the verdict. Those paragraphs are not in
 any role file, so a role cannot break it. Nothing else is in a role: no tools, no limits; those stay the node's and the
 configuration's.
 
@@ -48,9 +50,16 @@ SKIPPED = ('readme.md',)                                 # the folder's own READ
 # What the engine adds for a node of kind `review`, whatever the role says (the engine reads the verdict from the answer with
 # plan.VERDICT and counts the findings with plan.FINDING_LINE).
 REVIEW_CONTRACT = ('How to close your review (the engine reads it, so keep to it): list every finding on a line of its own that '
-                   'starts with `FINDING 1:`, `FINDING 2:` and so on, each naming where the problem is and what is wrong. Then '
-                   'end your answer with one line, `VERDICT: PASS` when there is no finding that must be fixed, or '
-                   '`VERDICT: CHANGES REQUESTED` when there is one. An answer without a VERDICT line is not read as a review.')
+                   'starts with `FINDING 1:`, `FINDING 2:` and so on, each naming where the problem is and what is wrong. A finding is '
+                   'something that must be fixed; a remark that need not be fixed goes on a line that starts `NOTE:`. Then '
+                   'end your answer with one line, `VERDICT: PASS` when there is no finding, or '
+                   '`VERDICT: CHANGES REQUESTED` when there is one. The last `VERDICT:` line is the verdict, and a `VERDICT: PASS` that comes '
+                   'with a `FINDING` line is refused. An answer without a VERDICT line is not read as a review.')
+# Added for a review node of a task card (`answer_check: card-table`): the table the engine looks for before it reads a PASS.
+CARD_CONTRACT = ('This review is of a task card, so write a table before the verdict: one line that starts with `CARD:` for each criterion of the '
+                 'card (met, partly or not met, with file and line), one for each "must not change" sentence (untouched or changed) and one for '
+                 'each test or assertion the card says is updated (updated or not). A row that says partly, not met, changed or not updated '
+                 'is a finding, so the verdict is then CHANGES REQUESTED; the engine refuses a `VERDICT: PASS` with no `CARD:` line at all.')
 
 
 class RoleFault(Exception):
@@ -159,6 +168,8 @@ def section(node: dict, repo: str, branch: str) -> str:
         parts.append(head + '\n' + fill(node['role_prompt'], repo, branch))
     if node.get('kind') == 'review' and not node.get('legacy'):
         parts.append(REVIEW_CONTRACT)
+        if node.get('answer_check') == 'card-table':
+            parts.append(CARD_CONTRACT)
     return '\n\n'.join(parts)
 
 
