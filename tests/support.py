@@ -64,8 +64,21 @@ def request_info(node: str = 'a', question: str = 'which region?\nsecond line', 
 
 
 def temp_dir(test) -> str:
-    handle = tempfile.TemporaryDirectory(prefix='pangoloop-test-')
-    test.addCleanup(handle.cleanup)
+    """A temporary folder removed after the test. A process the test started can still be ending and writing into it (seen on a Linux
+    runner: "Directory not empty" from `.pangoloop/runs`), so the removal is tried a few times before what is left is ignored."""
+    handle = tempfile.TemporaryDirectory(prefix='pangoloop-test-', ignore_cleanup_errors=True)
+
+    def remove():
+        import shutil
+        import time
+        for _ in range(5):
+            shutil.rmtree(handle.name, ignore_errors=True)
+            if not os.path.exists(handle.name):
+                return
+            time.sleep(0.2)
+        handle.cleanup()
+
+    test.addCleanup(remove)
     return os.path.realpath(handle.name)
 
 

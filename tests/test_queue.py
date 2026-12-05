@@ -2128,7 +2128,8 @@ class QueueData(unittest.TestCase):
         self.assertEqual(cancelled['state'], 'cancelled')
         self.assertEqual({name: cancelled['stages'][name]['state'] for name in ('read', 'seal', 'run', 'merge')},
                          {'read': 'not_reached', 'seal': 'done', 'run': 'failed', 'merge': 'not_reached'})
-        self.assertIn(cancelled['stages']['hidden']['state'], ('not_reached', 'failed'), 'it depends on the node the stop found')
+        self.assertIn(cancelled['stages']['hidden']['state'], ('not_reached', 'failed', 'done'),
+                      'it depends on the node the stop found (a fast machine ends the hidden node before the stop)')
         self.assertIsNone(cancelled['events'][-1]['seconds'], 'a task that is over does not go on staying in a state')
         self.assertFalse(cancelled['events'][-1]['open'])
 
