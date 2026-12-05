@@ -562,8 +562,9 @@ def begin(run, options: dict) -> tuple[dict, set[str], list[str]]:
 def _begin(run, options: dict, state: dict | None, notes: list[str]) -> tuple[dict, set[str], list[str]]:
     folder, repo = run.out, run.repo
     if run.isolated and (state or {}).get('trees_released'):
-        refuse(f"the trees of the run {run.name} were given back to slot {state.get('slot')} ({state.get('trees_note') or 'it ended, or '
-                'its workspace was cleaned up'}); its work cannot be restored from the folder. Start a new run")
+        note = state.get('trees_note') or 'it ended, or its workspace was cleaned up'
+        refuse(f"the trees of the run {run.name} were given back to slot {state.get('slot')} ({note}); its work cannot be restored "
+               'from the folder. Start a new run')
     if run.isolated and not os.path.isdir(run.workspace):
         refuse(f'the run\'s workspace {run.workspace} is gone (`pangoloop cleanup --workspace` or a person removed it); '
                'its work cannot be restored from the folder. Start a new run')

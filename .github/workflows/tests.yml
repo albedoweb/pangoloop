@@ -39,3 +39,7 @@ jobs:
           pgrep --version
       - name: Run the suite
         run: python scripts/test.py --jobs 4
+      - name: Show the output of each failing test file
+        if: failure()
+        run: |
+          for file in /tmp/pangoloop-tests-*/*; do echo "===== $file"; tail -n 120 "$file"; done
