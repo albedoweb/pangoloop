@@ -98,7 +98,8 @@ def placeholder_routes(nodes: list[dict], routes: dict, default: tuple[str, str]
         role = kind_of(node)
         if role in ('script', 'human'):
             continue
-        for category in ((node['category'],) if role != 'acceptance' else (node['category'], node.get('fix_category') or 'deep')):
+        for category in ((node['category'],) if role not in ('acceptance', 'acceptor') else
+                         (node['category'], node.get('fix_category') or 'deep') if role == 'acceptance' else (node['category'], 'judge')):
             if role == 'review':
                 category = node.get('route_category') or 'review'
             key = route_name(category, routes)
@@ -113,7 +114,7 @@ REQUIRED = ('label', 'category', 'role', 'depends_on', 'write_scope') + CONTRACT
 # category and the four other contract lines are optional for it (category defaults to `script`, the rest to '').
 SCRIPT_REQUIRED = ('label', 'role', 'depends_on', 'write_scope')   # and STEPS or steps_file (or both)
 STEPS_FILE_FORMATS = ('moves',)   # `steps_file_format: moves`: every line is `<old><TAB><new>`, one `move` each
-FIELDS = REQUIRED + ('kind', 'STEPS', 'steps_file', 'steps_file_format', 'may_be_empty', 'freeze', 'fix_rounds', 'fix_category', 'exclusive', 'replay', 'answer_check')
+FIELDS = REQUIRED + ('kind', 'STEPS', 'steps_file', 'steps_file_format', 'may_be_empty', 'freeze', 'fix_rounds', 'fix_category', 'exclusive', 'replay', 'answer_check', 'card', 'skip_if_same_tree')
 # `replay: <commit>` of a build node: a commit id or a ref name (the engine finds out whether it exists, before the run starts)
 REPLAY_VALUE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_./@^~+-]*')
 NO_SCOPE = ('nothing', 'none')   # a write_scope that says the node writes nothing (case and a final full stop ignored)
@@ -565,6 +566,8 @@ def parse_nodes(plan: str, strict: bool = True, roles=None) -> list[dict]:
                 if not REPLAY_VALUE.fullmatch(node['replay']):
                     raise SystemExit(f"node {node['id']}: replay is {node['replay']!r}; write a commit id (full or short) or a "
                                      'branch, tag or other ref name, with no spaces')
+            if 'card' in node and kind != 'acceptor':
+                raise SystemExit(f"node {node['id']}: card belongs to an acceptor node, and this node's kind is {kind!r}")
             if 'answer_check' in node:
                 if kind != 'review':
                     raise SystemExit(f"node {node['id']}: answer_check belongs to a review node, and this node's kind is {kind!r}")
@@ -611,6 +614,13 @@ def parse_nodes(plan: str, strict: bool = True, roles=None) -> list[dict]:
             if node['id'] in seen:
                 raise SystemExit(f"node {node['id']} is defined twice; every node needs its own id")
             seen.add(node['id'])
+        earlier: set[str] = set()
+        for node in nodes:
+            named = (node.get('skip_if_same_tree') or '').strip()
+            if named and named not in earlier:
+                raise SystemExit(f"node {node['id']}: skip_if_same_tree is {named!r}; write the id of a node that comes earlier in the plan "
+                                 '(the node whose accepted working tree this one is compared with)')
+            earlier.add(node['id'])
         for node in nodes:
             unknown = [dep for dep in node['deps'] if dep not in seen]
             if unknown:

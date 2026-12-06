@@ -72,7 +72,7 @@ import time
 import urllib.parse
 
 from pangoloop import children as procs, config, costs, guard, isolation, paths, project, projectenv, resume, roles as role_files, rulings, scopecheck, slots, slottrees, sparse, steps
-from pangoloop import answercheck, leftovers
+from pangoloop import acceptor, answercheck, containers, leftovers, tasks, timing
 from pangoloop.plan import (category_toolsets, placeholder_refusal, must_change, CONTRACT, DEFAULT_MAX_FIX_ROUNDS, DEFAULT_ROUTE, FIELDS, FINDING_LINE,
                            FOR_COORDINATOR, FOR_PERSON, MAX_REPAIRS, ASK_LINE, fix_limit, exclusive_names, ROUTES, VERDICT, Scope, find_request,
                            NO_CARD_TABLE, last_verdict, verdict_refusal,
@@ -389,6 +389,11 @@ def stop_workers(signum: int | None = None, frame: object = None) -> None:
     for pid in list(COMMANDS):
         kill_command(pid)
     try:
+        if CURRENT is not None:
+            CURRENT.remove_containers()   # a container outlives the engine that started it: it goes with the run
+    except BaseException:
+        pass
+    try:
         run = CURRENT
         if run is not None and not os.path.exists(f'{run.out}/result.json'):
             if not os.path.exists(f'{run.out}/finished_at'):
@@ -437,6 +442,11 @@ def write_result(run: 'Run', verdict: str, status: dict) -> None:
               'segments': copy.deepcopy(run.segments), 'labels': dict(run.labels),
               'limits': run.limits_in_force(), 'slot': run.slot,
               'resumes': len(run.segments) - 1}
+    kept = acceptor.record_of(run.out)   # the acceptor node's record (`acceptance` of result.json is the rounds of the script nodes)
+    if kept:
+        result['acceptor'] = kept
+    if run.container_records:
+        result['containers'] = list(run.container_records)   # wall, waited and peak memory of each command that ran in a container
     run.check_leftovers()   # idempotent: the processes a worker left in the run's trees, once the sessions have ended however the run ended
     result['leftovers'] = list(getattr(run, 'leftover_processes', []))
     if getattr(run, 'leftover_ended', None):
@@ -530,6 +540,14 @@ class Run:
         self.waited_total = 0.0                 # this segment's closed waiting seconds
         self.measured_total = 0.0               # this segment's seconds in commands that measure a requirement (not counted in `run_seconds`)
         self.prior_measured = 0.0               # the same of the earlier segments
+        self.lock_waited = 0.0                  # this segment's seconds nodes waited for an `exclusive` lock (summed over nodes; for the record)
+        self.place_waited = 0.0                 # ... for a free place under `max_parallel` (the same)
+        self.added_waited = 0.0                 # ... added by `add_waited`, e.g. a wait for a machine-wide container slot (not counted in `run_seconds`)
+        self.blocked_total = 0.0                # this segment's closed seconds in which every working node waited for a lock or a place (not counted)
+        self.blocked_since: float | None = None # when that began (monotonic), else None
+        self.blocked_nodes: dict[str, int] = {} # nodes that wait for a lock or a place now: node -> waits begun
+        self.open_waits: dict[int, tuple] = {}  # waits that have begun and not ended: token -> (node, start)
+        self.prior_unmetered = 0.0              # `blocked_seconds` and `added_wait_seconds` of the earlier segments
         self.idle_lock = threading.Lock()
         self.slot, self.slot_lock = 0, None     # the run's slot, taken below once the plan and the configuration are found sound
         self.isolated =bool(saved.get('isolated')) if saved else (ISOLATED and resume_options is None)
@@ -623,6 +641,7 @@ class Run:
         self.unfrozen_applied = 0          # lines of <run>/unfreeze.jsonl the engine has applied to `frozen`
         self.scope_checks: list[dict] = []   # every check of a worker's change against its scope (result.json)
         self.records: list[dict] = []
+        self.container_records: list[dict] = []   # one record for each command that ran in a container (`[container]`, pangoloop/containers.py)
         self.command_log: list[dict] = []   # every command of a script step and of the integration check (acceptance keeps its own)
         self.review_log: list[dict] = []    # every review verdict with its node and worker
         self.stop_reason: str | None = None   # why the run ended not verified, when the engine itself stopped it (`cost limit`)
@@ -660,10 +679,13 @@ class Run:
             self.segments = seed['segments']
             self.prior_waited = sum(float(item.get('waited_seconds') or 0) for item in self.segments)
             self.prior_measured = sum(float(item.get('measured_seconds') or 0) for item in self.segments)
-            self.prior_seconds = max(0.0, sum(float(item.get('seconds') or 0) for item in self.segments) - self.prior_waited - self.prior_measured)
+            self.prior_unmetered = timing.excluded_waits(self.segments)
+            self.prior_seconds = max(0.0, sum(float(item.get('seconds') or 0) for item in self.segments) - self.prior_waited - self.prior_measured
+                                     - self.prior_unmetered)
             self.plan_changes = seed['plan_changes']
             self.records = seed['records']
             self.command_log = list(seed.get('commands') or [])
+            self.container_records = list(seed.get('containers') or [])
             self.review_log = list(seed.get('review_log') or [])
             self.verdicts, self.findings = seed['verdicts'], seed['findings']
             self.sequence = seed['sequence']
@@ -798,6 +820,7 @@ class Run:
         if getattr(self, 'leftover_checked', False):
             return
         self.leftover_checked = True
+        self.remove_containers()
         self.leftover_processes, self.leftover_terminal, self.leftover_error, self.leftover_ended = [], [], None, []
         try:
             helpers = leftovers.helper_patterns(CONFIG)
@@ -818,6 +841,18 @@ class Run:
         except Exception as error:   # noqa: BLE001 (a fault of the look never changes a run's end)
             self.leftover_error = f'could not be listed: {type(error).__name__}: {error}'
             print(f'leftovers: {self.leftover_error}', flush=True)
+
+    def remove_containers(self) -> None:
+        """The end of the run: every container labelled with the run is removed (a command's own container is removed when it ends; this is for one a
+        killed engine left). Nothing is called without `[container]`."""
+        if not CONFIG.container and not getattr(RUNNER, 'profiles', None):
+            return
+        try:
+            found = containers.remove_run(CONFIG, self.name) + containers.remove_worker_boxes_of_run(CONFIG, RUNS, self.name)
+            if found:
+                print(f'containers: removed {found} left by the run', flush=True)
+        except Exception as error:   # noqa: BLE001 (a fault of the look never changes a run's end)
+            print(f'containers: could not be looked at: {type(error).__name__}: {error}', flush=True)
 
     def look_at_slot(self) -> None:
         """The slot's trees at the hand-out: processes of an earlier run that still work there. `report` and `wait` say them (under `wait` the
@@ -952,6 +987,7 @@ class Run:
                 self.segments[-1]['seconds'] = round(time.monotonic() - self.segment_began, 1)
                 self.segments[-1]['waited_seconds'] = round(self.waited_now(), 1)
                 self.segments[-1]['measured_seconds'] = round(self.measured_total, 1)
+                self.segments[-1].update(timing.segment_waits(self.lock_waited, self.place_waited, self.added_waited, self.blocked_now()))
             for _ in range(5):
                 try:
                     return copy.deepcopy({
@@ -967,7 +1003,7 @@ class Run:
                         'labels': dict(self.labels),
                         'limit_flags': self.limit_flags, 'limits': self.limits_in_force(),
                         'slot': self.slot, 'stop_reason': self.stop_reason or self.halt,
-                        'commands': self.command_log, 'review_log': self.review_log,
+                        'commands': self.command_log, 'review_log': self.review_log, 'containers': self.container_records,
                         'cost': costs.run_cost(self.records, PRICES, self.max_cost_usd)})
                 except RuntimeError:   # another thread changed a dict while it was copied
                     time.sleep(0.01)
@@ -1228,7 +1264,7 @@ class Run:
         return self.listed(list(files), frozenset(frozen))
 
     def checked_ask(self, node: dict, category: str, scope: 'Scope | None', who: str, cwd: str | None = None,
-                    extra: tuple = (), **prompt_kwargs) -> dict:
+                    extra: tuple = (), text: str | None = None, **prompt_kwargs) -> dict:
         """`ask` for one worker of `node` (its prompt is `self.prompt(node, **prompt_kwargs)`), with the check of its change.
 
         With node worktrees and a readable scope (`scope` is None for one that is not: then this is exactly `ask`) the folder is
@@ -1237,7 +1273,7 @@ class Run:
         if the check still finds one, the engine puts the files back itself and the node fails (ScopeViolation). `extra` are
         files that are allowed besides the scope (the conflicting files of a rebase). With PANGOLOOP_ENFORCE_SCOPE=0 a violation
         is recorded and fails nothing. `who` is `node`, `repair` or `reviewer`."""
-        prompt = self.prompt(node, **prompt_kwargs)
+        prompt = text if text is not None else self.prompt(node, **prompt_kwargs)   # `text`: a prompt the node wrote itself (the acceptor's)
         if not NODE_WORKTREES or scope is None:
             return self.ask(node['id'], category, prompt, cwd=cwd)
         folder = cwd or self.repo
@@ -1617,6 +1653,14 @@ class Run:
             elif not idle and self.idle_since is not None:
                 self.waited_total += now - self.idle_since
                 self.idle_since = None
+            # the same for waiting for a lock or a place: the time counts as the run's work while any node works
+            working = [name for name, value in getattr(self, 'status', {}).items() if value == 'running' and name not in self.blocked_nodes]
+            blocked = bool(self.blocked_nodes) and not working
+            if blocked and self.blocked_since is None:
+                self.blocked_since = now
+            elif not blocked and self.blocked_since is not None:
+                self.blocked_total += now - self.blocked_since
+                self.blocked_since = None
 
     def waited_now(self) -> float:
         """This segment's seconds so far in which nothing worked and a request waited for its answer."""
@@ -1626,8 +1670,61 @@ class Run:
     def run_elapsed(self) -> float:
         """The run's WORKING seconds over all segments: the earlier segments' (a resume carries them over; the time between a
         stop and a resume is not counted) and this one's so far, less the seconds in which every unfinished node waited for
-        the answer to a request. The wall time is in the segments' `seconds`; the waited part in their `waited_seconds`."""
-        return self.prior_seconds + (time.monotonic() - self.segment_began) - self.waited_now() - self.measured_total
+        the answer to a request, and those in which every working node waited for an `exclusive` lock or a place under
+        `max_parallel` (`blocked_now`), and the seconds `add_waited` added. The wall time is in the segments' `seconds`; the
+        waited part in their `waited_seconds`, `blocked_seconds` and `added_wait_seconds`."""
+        return (self.prior_seconds + (time.monotonic() - self.segment_began) - self.waited_now() - self.measured_total
+                - self.blocked_now() - self.added_waited)
+
+    def blocked_now(self) -> float:
+        """This segment's seconds so far in which no node worked and some waited for a lock or a place."""
+        with self.idle_lock:
+            return self.blocked_total + (time.monotonic() - self.blocked_since if self.blocked_since is not None else 0.0)
+
+    def begin_wait(self, node_id: str) -> int:
+        """A node begins to wait for an `exclusive` lock or for a place under `max_parallel`; the token goes to `end_wait`. While no other
+        node works, the wait is not the run's time (`run_elapsed`), and it is already left out before it ends."""
+        with self.idle_lock:
+            token = max(self.open_waits, default=0) + 1
+            self.open_waits[token] = (node_id, time.monotonic())
+            self.blocked_nodes[node_id] = self.blocked_nodes.get(node_id, 0) + 1
+        self.tally()
+        return token
+
+    def end_wait(self, token: int, field: str) -> float:
+        """The wait of `token` is over: returns its seconds, adds them to the run's total of locks (`exclusive_wait_seconds`) or places
+        (`place_wait_seconds`; also on the node's record)."""
+        with self.idle_lock:
+            node_id, began = self.open_waits.pop(token, ('', time.monotonic()))
+            seconds = time.monotonic() - began
+            if self.blocked_nodes.get(node_id, 0) <= 1:
+                self.blocked_nodes.pop(node_id, None)
+            else:
+                self.blocked_nodes[node_id] -= 1
+            if field == 'place_wait_seconds':
+                self.place_waited += seconds
+            else:
+                self.lock_waited += seconds
+        self.tally()
+        if field == 'place_wait_seconds' and node_id and seconds >= 0.05:
+            with self.state_lock:
+                progress = self.node_progress(node_id)
+                progress[field] = round(progress.get(field, 0) + seconds, 1)
+        return seconds
+
+    def add_waited(self, seconds: float) -> None:
+        """Seconds this run spent waiting for a place of a kind it cannot measure itself (a machine-wide container slot, once the wait is
+        over): they do not count toward `run_seconds`, as the waiting for an `exclusive` lock or for a place under `max_parallel` does not.
+        The record shows them as `added_wait_seconds` of the segment. Thread-safe."""
+        if seconds and seconds > 0:
+            with self.idle_lock:
+                self.added_waited += float(seconds)
+
+    def placed(self, token: int, job, *args):
+        """Runs `job(*args)` (a node's job, first argument the node) in a pool thread that has just become free: the time since the
+        node was submitted (the `begin_wait` token) was waiting for a place under `max_parallel`."""
+        self.end_wait(token, 'place_wait_seconds')
+        return job(*args)
 
     def check_time_limit(self, node_id: str | None) -> None:
         """Before a worker starts and before each command of a script, acceptance or integration step: when the run's time
@@ -1892,8 +1989,11 @@ class Run:
     def guarded(self, job, *args):
         """Runs a node's job holding one of the MAX_PARALLEL slots (SG_HUMAN only: a node that waits for a human gives
         its slot back, which the plain pool could not do)."""
+        token = self.begin_wait(args[0]['id']) if args and isinstance(args[0], dict) and 'id' in args[0] else None
         self.slots.acquire()
         self.holder.held = True
+        if token is not None:
+            self.end_wait(token, 'place_wait_seconds')
         try:
             return job(*args)
         finally:
@@ -1912,13 +2012,16 @@ class Run:
         command = RUNNER.command(session=f'sg-{self.name}-{self.born}-{tag}', model=model, provider=provider,
                                  prompt_file=f'{folder}/prompt.txt',
                                  toolsets=CATEGORY_TOOLSETS.get(category, TOOLSETS), max_turns=MAX_TURNS,
-                                 extra_dirs=[self.out])   # the run folder holds the plan, the scratch folders and the copies
-        self.holder.env = dict(RUNNER.env(f'sg-{self.name}-{self.born}-{tag}', model, provider) or {}, PANGOLOOP_WORKER=tag)
+                                 extra_dirs=[self.out],   # the run folder holds the plan, the scratch folders and the copies
+                                 **({'category': category} if getattr(RUNNER, 'profiles', None) else {}))   # `[runner.hermes] profiles`: the profile of the category
+        self.holder.env = dict(RUNNER.env(f'sg-{self.name}-{self.born}-{tag}', model, provider) or {}, PANGOLOOP_WORKER=tag,
+                               **(getattr(self.holder, 'worker_env', None) or {}))   # what the node adds for this worker (the acceptor's log)
         scratch = getattr(self.holder, 'scratch', None) if NODE_SCRATCH else None
         if scratch:   # temporary files of the worker and of its tools go into the node's scratch folder, not /tmp
             self.holder.env = dict(self.holder.env or {}, TMPDIR=scratch)
         started = time.time()
         waits = 0
+        removed_boxes = None   # containers a Hermes session left (pangoloop/containers.py); None: nothing looked for
         project_wait = 0.0   # seconds waited for a place among limits.max_workers_project: not part of `seconds`
         first_wait = None
         while True:
@@ -1931,6 +2034,7 @@ class Run:
                 result = self.launch(command, folder, cwd)
             finally:
                 slots.release(held)
+                removed_boxes = self.remove_worker_containers(category, folder, cwd or self.repo, removed_boxes)
             refused = RUNNER.retry_after_refusal(self.stderr_text(folder), result.exit_code, result.text)
             if not refused or waits >= RUNNER.refusal_max_waits:
                 break
@@ -1944,6 +2048,8 @@ class Run:
                   'limit_waits': waits, 'runner': RUNNER.name, 'provider': provider,
                   'worker_kind': worker_kind(tag, self.nodes),
                   'ok': code == 0 and bool(answer.strip()) and not refused, 'answer': answer}
+        if removed_boxes is not None:
+            record['containers_removed'] = removed_boxes
         if MAX_WORKERS_PROJECT is not None:
             record['project_wait_seconds'] = round(project_wait, 1)
         if result.stopped_by == 'node_limit':
@@ -1968,6 +2074,19 @@ class Run:
         print(f"{tag:<28}{model:<16}exit={code:<4}{record['seconds']:>6}s" + (f'  waited {waits}x for a slot' if waits else ''),
               flush=True)
         return record
+
+    def remove_worker_containers(self, category: str, folder: str, cwd: str, before: int | None) -> int | None:
+        """After a Hermes session ended, however it ended: the containers it left (`hermes-agent=1`) are removed, those of its session id, or else those
+        mounted on its working folder. Done only for a project with `[container]` or `[runner.hermes] profiles`; nothing is said when there is no runtime.
+        Returns the running count of removed containers (None while nothing was looked for)."""
+        if not hasattr(RUNNER, 'profile_for') or not (CONFIG.container or getattr(RUNNER, 'profiles', None)):
+            return before
+        try:
+            count = containers.remove_worker_boxes(CONFIG, RUNNER.profile_for(category), containers.session_id_of(f'{folder}/events.jsonl'), cwd)
+        except Exception as error:   # noqa: BLE001 (a fault of the look never changes a worker's result)
+            print(f'containers: a worker\'s containers could not be looked at: {type(error).__name__}: {error}', flush=True)
+            return before
+        return (before or 0) + count
 
     def give_up_if_stopping(self) -> None:
         """Called on every pass of a wait for a shared lock: the wait ends when the run is being stopped."""
@@ -2072,8 +2191,12 @@ class Run:
         exits 124. Used by the acceptance node and by the `run` step of a script node. Before it starts, the run's time limit is
         checked (TimeLimit). The start time stays in `self.holder.command_started` for the caller that keeps a record of it."""
         self.check_time_limit(node_id)
+        self.holder.container_record = None
         began = time.time()
         self.holder.command_started = round(began)
+        inside = containers.kind_of(CONFIG, command)
+        if inside:
+            return self.shell_in_container(inside, command, cwd, kind, node_id, timeout)
         process = start_process(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, start_new_session=True, env=self.child_env(cwd=cwd))   # a group of its own: the leader of it is the shell;
         key = self.child_started(process.pid, kind, command)
@@ -2097,6 +2220,30 @@ class Run:
             self.note_command(node_id, kind, command, began, code, seconds)
         return code, output or '', seconds
 
+    def shell_in_container(self, inside: str, command: str, cwd: str, kind: str, node_id: str | None, timeout: float | None) -> tuple[int, str, int]:
+        """`shell` for a command that `[container]` puts in a container (pangoloop/containers.py): the same results, the same records. The seconds it
+        waited for a machine-wide slot are neither the command's time nor part of the run's time limit (`add_waited`)."""
+        done = containers.maybe_run(CONFIG, inside, command, cwd, self.child_env(cwd=cwd), timeout or ACCEPTANCE_SECONDS, self.name,
+                                    give_up=lambda: STOPPING)
+        code, output, seconds, record = done
+        began = time.time() - seconds
+        self.holder.command_started = round(began)
+        self.holder.container_record = record
+        self.add_waited(record['waited_seconds'])   # the report shows it as waited time (`added_wait_seconds`), out of `run_seconds`
+        with self.state_lock:
+            self.container_records.append(dict(record, node=self.base_node(node_id) if node_id else None, kind=kind))
+        print(f"{node_id or '-'}: {kind} `{command[:44]}` in a container ({record['image']}): exit {code}, {record['wall_seconds']:g} s, "
+              f"waited {record['waited_seconds']:g} s, peak memory {record['peak_memory'] or 'unknown'}", flush=True)
+        if MEASURE_COMMAND in command:
+            with self.idle_lock:
+                self.measured_total += seconds
+        self.note_spend(output, node_id, kind, command, code, seconds)
+        if kind != 'acceptance command':
+            self.note_command(node_id, kind, command, began, code, seconds)
+        else:
+            self.save_state()
+        return code, output, seconds
+
     def note_command(self, node_id: str | None, kind: str, command: str, began: float, code: int, seconds: float) -> None:
         """One entry of `commands` in state.json: what ran, when it started, how long it took and how it ended."""
         with self.state_lock:
@@ -2113,7 +2260,11 @@ class Run:
         if not names:
             yield
             return
-        held, waited = slots.acquire_all(RUNS, [f'x-{name}' for name in names], self.give_up_if_stopping)
+        token = self.begin_wait(node['id'])
+        try:
+            held, waited = slots.acquire_all(RUNS, [f'x-{name}' for name in names], self.give_up_if_stopping)
+        finally:
+            self.end_wait(token, 'exclusive_wait_seconds')
         with self.state_lock:
             progress = self.node_progress(node['id'])
             progress['exclusive_wait_seconds'] = round(progress.get('exclusive_wait_seconds', 0) + waited, 1)
@@ -2237,6 +2388,36 @@ class Run:
             print(f"{node['id']}: script failed: {failure.splitlines()[0]}", flush=True)
         return ok
 
+    def note_tree(self, node_id: str) -> None:
+        """Keeps the fingerprint of the working tree as it stands now, accepted with the node (a node that names it in `skip_if_same_tree`
+        is compared with it). Taken while no other node changes the folder."""
+        with INTEGRATION_LOCK:
+            tree = resume.tree_fingerprint(self.repo, self.out)
+        with self.state_lock:
+            self.node_progress(node_id)['tree'] = tree
+
+    def skip_for_same_tree(self, node: dict) -> bool:
+        """True, with the node accepted and its record written, when the working tree is the one the node `skip_if_same_tree` names was
+        accepted with. A different tree, or none recorded, is False: the node runs as any other."""
+        named = node['skip_if_same_tree'].strip()
+        before = self.node_progress(named).get('tree')
+        if not before:
+            return False
+        with INTEGRATION_LOCK:
+            now = resume.tree_fingerprint(self.repo, self.out)
+        if now != before:
+            return False
+        text = f'same tree as {named}'
+        with self.state_lock:
+            record = self.node_progress(node['id'])
+            record.update(status='accepted', commit=record.get('checkpoint') or self.tip, checkpoint=record.get('checkpoint'), changed=False,
+                          reason=None, segment=len(self.segments), skipped=text, tree=now)
+            if node['id'] not in self.segments[-1]['nodes_run']:
+                self.segments[-1]['nodes_run'].append(node['id'])
+        print(f"{node['id']}: skipped: {text}", flush=True)
+        self.save_state()
+        return True
+
     def check_retries(self) -> int:
         """`[tasks] check_retries`: how often a failing acceptance command is run again before it counts as failed (0 when unset)."""
         value = project.read_table(self.project, 'tasks').get('check_retries') if self.project else 0
@@ -2280,6 +2461,8 @@ class Run:
                     # `tail` (the last 2,000 characters of the output) is a record for the viewer; no prompt reads it
                     entry['commands'].append({'command': command, 'started': getattr(self.holder, 'command_started', None),
                                               'exit': code, 'seconds': seconds, 'tail': output[-2000:]})
+                    if getattr(self.holder, 'container_record', None):
+                        entry['commands'][-1]['container'] = self.holder.container_record
                     if retries:
                         entry['commands'][-1]['retries'] = retries
                     if tolerated:
@@ -2511,21 +2694,301 @@ class Run:
             self.checked_ask(fix, node.get('fix_category') or 'deep', self.upstream_scope(node), 'repair')
             self.checkpoint(node['id'], f"{fix['id']} done")
 
+    # ---- the independent acceptor of `[interface]` requirements (pangoloop/acceptor.py)
+
+    def acceptor_ask(self, node: dict, category: str, text: str, role: str, state: dict, log: str | None = None, scope: Scope | None = None) -> dict:
+        """One worker of the acceptor node with a prompt the node wrote: no plan, no handoff, nothing writable. `role` is `acceptor` or
+        `judge`; the acceptor's worker gets the observations log in its environment and nobody else does."""
+        self.holder.worker_env = {'PANGOLOOP_OBSERVATIONS': log} if log else {}
+        try:
+            record = self.checked_ask(node, category, scope if scope is not None else Scope([]), 'reviewer' if scope is None else 'node', text=text)
+        finally:
+            self.holder.worker_env = {}
+        state['records'][role].append(record)
+        return record
+
+    def run_acceptor(self, node: dict) -> bool:
+        """A node of kind `acceptor`: an independent worker writes a scenario for the `[interface]` requirements of the card and runs it,
+        every look at the product an `observe` call; a requirement not met goes to a judge, and one the judge puts on the code to one repair
+        and a second run of the same scenario. The seconds of the node do not count toward `run_seconds`. The record is `acceptance.json`."""
+        began = time.time()
+        state = {'items': {}, 'records': {'acceptor': [], 'judge': [], 'repair': []}, 'failed': None}
+        try:
+            return self.acceptor_steps(node, state)
+        finally:
+            with self.idle_lock:
+                self.measured_total += round(time.time() - began)
+            self.write_acceptance(state)
+
+    def fail_acceptor(self, node: dict, state: dict, word: str, text: str) -> bool:
+        state['failed'] = word
+        self.fail_node(node['id'], f'{word}: {text}')
+        return False
+
+    def write_acceptance(self, state: dict) -> None:
+        items = [state['items'][number] for number in sorted(state['items'])]
+        data = {'items': items, 'summary': acceptor.summary_of(items), 'failed': state.get('failed'), 'kept_files': state.get('kept') or [],
+                'workers': {role: acceptor.worker_totals(records) for role, records in state['records'].items()}}
+        with open(f'{self.out}/acceptance.json.tmp', 'w') as handle:
+            json.dump(data, handle, indent=1)
+        os.replace(f'{self.out}/acceptance.json.tmp', f'{self.out}/acceptance.json')
+
+    def acceptor_observations(self, log: str, ids: list[str], first: int) -> list[dict]:
+        found = {record.get('id'): record for record in acceptor.read_log(log)[first:]}
+        return [{'id': each, 'command': found[each].get('command'), 'exit': found[each].get('exit')} for each in ids if each in found]
+
+    def acceptor_answer(self, node: dict, state: dict, log: str, make_prompt, check) -> tuple:
+        """Asks the acceptor (`make_prompt(refusal)` is the prompt) until `check(answer, entries)` finds no fault, at most twice.
+        (what check returned, None, the log length before the ask) or (None, the faults of the last answer, that length). `entries`: the
+        log lines written since this ask began."""
+        first = len(acceptor.read_log(log))
+        refusal = ''
+        faults: list[str] = []
+        for _ in range(2):
+            record = self.acceptor_ask(node, 'acceptor', make_prompt(refusal), 'acceptor', state, log)
+            if not record['ok']:
+                faults = ['the session ended with no answer']
+            else:
+                found, faults = check(record['answer'], acceptor.read_log(log)[first:])
+                if not faults:
+                    return found, None, first
+            refusal = '\n'.join(f'- {fault}' for fault in faults)
+            print(f"{node['id']}: the acceptor's answer is refused: {faults[0]}", flush=True)
+        return None, faults, first
+
+    def acceptor_steps(self, node: dict, state: dict) -> bool:
+        card_path = node.get('card') or ''
+        try:
+            with open(card_path) as handle:
+                card = tasks.parse(handle.read(), card_path)
+        except (OSError, tasks.TaskError) as error:
+            return self.fail_acceptor(node, state, 'acceptor answer', f'the card {card_path} cannot be read ({getattr(error, "strerror", None) or error})')
+        items = [item for item in card.criteria if item.kind in ('interface', 'judged')]
+        kinds = {item.number: item.kind for item in items}
+        interface = [number for number, kind in kinds.items() if kind == 'interface']
+        table = project.read_table(self.project, 'tasks') if self.project else {}
+        tools = acceptor.tools_of(table)
+        minutes = table.get('acceptor_minutes') if isinstance(table.get('acceptor_minutes'), int) else acceptor.MINUTES
+        folder = f'{self.out}/acceptance'
+        os.makedirs(folder, exist_ok=True)
+        log = f'{folder}/observations.jsonl'
+        scratch = self.scratch_folder('acceptance')
+        for number, item in kinds.items():
+            state['items'][number] = {'item': number, 'kind': item, 'verdict': None, 'sentence': '', 'observation_ids': [], 'observations': [],
+                                      'ruling': None, 'repaired': False}
+        for item in items:
+            state['items'][item.number]['text'] = acceptor.title_of(item)
+        if not tools:
+            if interface:
+                return self.fail_acceptor(node, state, 'acceptor answer', 'the project sets no `[tasks] acceptance_tools`, so the acceptor has no command to run')
+            for entry in state['items'].values():   # only `[judged]` items, and nothing to look with: recorded as not seen, never a block
+                entry.update(verdict='not seen', sentence='the project sets no `[tasks] acceptance_tools`')
+            return True
+        # 1. the scenario
+        scenario_file = f'{scratch}/scenario.md'
+
+        def read_scenario() -> str | None:
+            try:
+                with open(scenario_file, errors='replace') as handle:
+                    return handle.read()
+            except OSError:
+                return None
+
+        refusal = ''
+        for _ in range(2):
+            record = self.acceptor_ask(node, 'acceptor', acceptor.scenario_prompt(items, tools, minutes, scratch, refusal), 'acceptor', state, log)
+            faults = ['the session ended with no answer'] if not record['ok'] else acceptor.scenario_faults(read_scenario(), interface)
+            if not faults:
+                break
+            refusal = '\n'.join(f'- {fault}' for fault in faults)
+            print(f"{node['id']}: the scenario is refused: {faults[0]}", flush=True)
+        else:
+            return self.fail_acceptor(node, state, 'acceptor answer', 'no scenario that names every `[interface]` requirement: ' + faults[0])
+        scenario = read_scenario() or ''
+        # 2. the run
+        diff = f'{folder}/change.diff'
+        self.write_diff(diff)
+        results = self.acceptor_run(node, state, log, scenario, items, kinds, scratch, diff, minutes, tools)
+        if results is None:
+            return False
+        self.note_verdicts(state, results, log)
+        stuck = [number for number in interface if state['items'][number]['verdict'] == 'cannot check']
+        if stuck:
+            return self.fail_acceptor(node, state, 'cannot check', 'the acceptor could not check requirement' + ('s ' if len(stuck) > 1 else ' ')
+                                      + ', '.join(str(number) for number in stuck) + ': ' + '; '.join(state['items'][n]['sentence'] or '-' for n in stuck))
+        missed = [number for number in interface if state['items'][number]['verdict'] == 'not met']
+        if missed:
+            # 4. the judge
+            blocks = []
+            for number in missed:
+                entry = state['items'][number]
+                seen = [record for record in acceptor.read_log(log) if record.get('id') in entry['observation_ids']]
+                blocks.append(f"Requirement {number}: " + next(acceptor.item_text(item) for item in items if item.number == number)
+                              + f"\nThe acceptor's scenario:\n{acceptor.scenario_section(scenario, number) or '(none)'}\n"
+                              + "The acceptor's verdict: not met - " + entry['sentence'] + '\nThe observations:\n'
+                              + '\n'.join(f"- {each.get('id')}: `{each.get('command')}`, exit {each.get('exit')}, the end of the output:\n"
+                                          + '\n'.join('    ' + line for line in str(each.get('output') or '').splitlines()[-TOLERATED_LINES:])
+                                          for each in seen))
+            rulings, faults = {}, []
+            refusal = ''
+            for _ in range(2):
+                record = self.acceptor_ask(node, 'judge', acceptor.judge_prompt(blocks, diff, refusal), 'judge', state)
+                rulings, faults = acceptor.ruling_faults(record['answer'], missed) if record['ok'] else ({}, ['the session ended with no answer'])
+                if not faults:
+                    break
+                refusal = '\n'.join(f'- {fault}' for fault in faults)
+                print(f"{node['id']}: the judge's answer is refused: {faults[0]}", flush=True)
+            else:
+                return self.fail_acceptor(node, state, 'acceptor answer', "the judge's answer is not usable: " + faults[0])
+            code = []
+            for number in missed:
+                entry = state['items'][number]
+                entry['ruling'] = rulings[number]
+                if rulings[number]['ruling'] == 'check':
+                    entry.update(first_verdict='not met', verdict='met')   # the check was wrong: the requirement counts as met
+                else:
+                    code.append(number)
+            if code:
+                for number in code:
+                    state['items'][number]['first_verdict'] = 'not met'
+                self.acceptor_repair(node, state, code, items, rulings, diff)
+                self.write_diff(diff)
+                again = self.acceptor_run(node, state, log, scenario, [item for item in items if item.number in code],
+                                          {number: kinds[number] for number in code}, scratch, diff, minutes, tools)
+                if again is None:
+                    return False
+                self.note_verdicts(state, again, log)
+                for number in code:
+                    state['items'][number]['repaired'] = True
+                stuck = [number for number in code if state['items'][number]['verdict'] == 'cannot check']
+                if stuck:
+                    return self.fail_acceptor(node, state, 'cannot check', 'after the repair the acceptor could not check requirement'
+                                              + ('s ' if len(stuck) > 1 else ' ') + ', '.join(str(number) for number in stuck))
+                still = [number for number in code if state['items'][number]['verdict'] == 'not met']
+                if still:
+                    return self.fail_acceptor(node, state, 'acceptance not met', 'requirement' + ('s ' if len(still) > 1 else ' ')
+                                              + ', '.join(str(number) for number in still) + ' still not met after one repair: '
+                                              + '; '.join(state['items'][n]['sentence'] for n in still))
+        if card.keep_scenarios and interface and not self.keep_scenarios(node, state, card, table, scenario, items, tools, minutes, scratch):
+            return False
+        print(f"{node['id']}: {acceptor.summary_line({'items': list(state['items'].values())})}", flush=True)
+        return True
+
+    def untracked(self) -> set[str]:
+        done = self.git(self.repo, 'status', '--porcelain', '--untracked-files=all', check=False)
+        return {line[3:].strip().strip('"') for line in (done.stdout or '').splitlines() if line.startswith('??')}
+
+    def keep_scenarios(self, node: dict, state: dict, card, table: dict, scenario: str, items, tools: list[str], minutes: int, scratch: str) -> bool:
+        """`keep_scenarios: true`: with every `[interface]` requirement met, a worker turns the passing scenario into NEW test files in the
+        places for new tests (nothing else is writable); `[tasks] checks` then run once and must pass, else the worker is asked once more.
+        The files stay in the run's tree, so they are in its result. `[judged]` requirements are never kept."""
+        places = tasks.expand_new_tests(card, table)
+        if not places:
+            return self.fail_acceptor(node, state, 'kept scenarios fail', 'the card says keep_scenarios, but neither it nor `[tasks]` names a place for new tests (`new_tests`)')
+        kept_items = [item for item in items if item.kind == 'interface']
+        before = self.untracked()
+        problem = ''
+        for _ in range(2):
+            text = acceptor.keep_prompt(kept_items, scenario, tools, places, table.get('checks') or [], problem)
+            record = self.acceptor_ask(node, 'acceptor', text, 'acceptor', state, scope=Scope(places))
+            made = sorted(self.untracked() - before)
+            outside = [path for path in made if not Scope(places).allows(path)]
+            problems = []
+            if not record['ok']:
+                problems.append('the session ended with no answer')
+            if outside:
+                problems.append('files outside the places for new tests: ' + ', '.join(outside))
+                for path in outside:
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(self.repo, path))
+                made = [path for path in made if path not in outside]
+            if not made:
+                problems.append('no new test file was written')
+            for command in (table.get('checks') or []) if not problems else []:
+                code, output, _ = self.shell(command, self.repo, 'command', node['id'])
+                if code != 0:
+                    problems.append(f'the check `{command}` exited {code}; the end of its output:\n' + '\n'.join(output.splitlines()[-TOLERATED_LINES:]))
+                    break
+            if not problems:
+                state['kept'] = made
+                return True
+            problem = '\n'.join(f'- {each}' for each in problems)
+            print(f"{node['id']}: the kept scenarios are refused: {problems[0].splitlines()[0]}", flush=True)
+        return self.fail_acceptor(node, state, 'kept scenarios fail', problem.replace('\n', ' ')[:600])
+
+    def acceptor_run(self, node, state, log, scenario, items, kinds, scratch, diff, minutes, tools):
+        """Step 2 for `items` (the whole card's, or those a repair touched): {number: verdict} or None (the node has failed)."""
+        results, faults, first = self.acceptor_answer(
+            node, state, log,
+            lambda refusal: acceptor.run_prompt(items, scenario, tools, minutes, scratch, diff, refusal),
+            lambda answer, entries: acceptor.check_verdicts(answer, kinds, entries))
+        if results is None:
+            self.fail_acceptor(node, state, 'acceptor answer', 'the verdicts are not usable: ' + '; '.join(faults[:3]))
+            return None
+        state['first'] = first
+        return results
+
+    def note_verdicts(self, state: dict, results: dict, log: str) -> None:
+        first = state.get('first', 0)
+        for number, found in results.items():
+            entry = state['items'][number]
+            entry.update(verdict=found['verdict'], sentence=found['sentence'], observation_ids=found['ids'],
+                         observations=self.acceptor_observations(log, found['ids'], first))
+
+    def acceptor_repair(self, node: dict, state: dict, numbers: list[int], items, rulings: dict, diff: str) -> None:
+        """The one repair of the requirements the judge put on the code: a worker of the coder's category with the upstream scope."""
+        progress = self.node_progress(node['id'])
+        fixes = progress['fix_rounds'] + 1
+        progress['fix_rounds'] = fixes
+        self.save_state()
+        blocks = []
+        for number in numbers:
+            entry = state['items'][number]
+            blocks.append(f"Requirement {number}: " + next(acceptor.item_text(item) for item in items if item.number == number)
+                          + f"\nThe observation: {entry['sentence']} (observations {', '.join(entry['observation_ids'])}, in {self.out}/acceptance/observations.jsonl)"
+                          + f"\nThe judge's reason: {rulings[number]['reason']}")
+        fix = {'id': f"{node['id']}-fix{fixes}", 'label': 'Repair the requirements the acceptor found not met', 'TASK': acceptor.repair_task(blocks),
+               'DELIVERABLE': 'the fixes; in the handoff, each requirement and what was changed for it.',
+               'SCOPE': 'only files the task statement allows; change nothing the requirements do not need.',
+               'VERIFY': 'every command under "Done means" in the task statement exits 0.',
+               'STOP WHEN': 'those commands pass, or a requirement cannot be met as written (then report which and why).'}
+        above = set(self.ancestor_ids(node))
+        builders = [found for found in self.nodes if found['id'] in above and kind_of(found) == 'build']   # in the plan's order
+        category = (builders[-1].get('category') if builders else None) or 'default'
+        record = self.checked_ask(fix, category, self.upstream_scope(node), 'repair')
+        state['records']['repair'].append(record)
+        for number in numbers:
+            state['items'][number]['repaired'] = True
+        self.checkpoint(node['id'], f"{fix['id']} done")
+
+    def write_diff(self, path: str) -> None:
+        """`git diff <base>` of the run's tree, in a file of the run folder, for the acceptor to find where to look."""
+        done = self.git(self.repo, 'diff', self.base or 'HEAD', check=False)
+        with open(path, 'w') as handle:
+            handle.write(done.stdout or '')
+
     def execute(self) -> str:
         # (a resumed run starts with the nodes that git confirmed as accepted; they are not run again)
         status: dict[str, str] = StatusBoard(self, {node['id']: 'accepted' if node['id'] in self.carried else 'waiting'
                                                     for node in self.nodes})
         self.status = status   # the same dict, so a stop can report the statuses reached so far
+        self.compared_nodes = {node['skip_if_same_tree'].strip() for node in self.nodes if node.get('skip_if_same_tree')}   # their trees are kept
         # With SG_HUMAN a node that waits for a human gives its slot back (see `guarded`), so the pool has a thread for
         # every node and the slots are counted by the semaphore; without it the pool is the old MAX_PARALLEL.
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(self.nodes)) if HUMAN else MAX_PARALLEL) as pool:
             running: dict[concurrent.futures.Future, str] = {}
-            submit = (lambda fn, *args: pool.submit(self.guarded, fn, *args)) if HUMAN else pool.submit
+            submit = ((lambda fn, *args: pool.submit(self.guarded, fn, *args)) if HUMAN
+                      else (lambda fn, *args: pool.submit(self.placed, self.begin_wait(args[0]['id']), fn, *args)))
             while True:
+                skipped_now = False
                 for node in self.nodes:
                     if self.halt or self.stop_reason:
                         break   # the human stopped the run (or did not answer), or the cost limit was reached: no node starts
                     if status[node['id']] == 'waiting' and all(status[dep] == 'accepted' for dep in node['deps']):
+                        if node.get('skip_if_same_tree') and self.skip_for_same_tree(node):
+                            status[node['id']] = 'accepted'   # nothing changed since the node it names: it is accepted without running
+                            skipped_now = True
+                            continue
                         status[node['id']] = 'running'
                         with self.state_lock:
                             record = self.node_progress(node['id'])
@@ -2533,7 +2996,7 @@ class Run:
                             if node['id'] not in self.segments[-1]['nodes_run']:
                                 self.segments[-1]['nodes_run'].append(node['id'])
                         self.save_state()
-                        job = {'review': self.run_review, 'acceptance': self.run_acceptance,
+                        job = {'review': self.run_review, 'acceptance': self.run_acceptance, 'acceptor': self.run_acceptor,
                                'script': self.run_script}.get(kind_of(node), self.run_plain)
                         if HUMAN and kind_of(node) == 'human':
                             running[pool.submit(self.run_human, node)] = node['id']   # no worker: needs no slot and no lock
@@ -2543,6 +3006,8 @@ class Run:
                             running[submit(self.run_in_repository, node, job)] = node['id']
                         else:
                             running[submit(self.in_shared_folder, node, job)] = node['id']
+                if skipped_now:
+                    continue   # a node was accepted with no run: what waited for it may start now
                 if not running:
                     break
                 done, _ = concurrent.futures.wait(running, return_when=concurrent.futures.FIRST_COMPLETED)
@@ -2567,6 +3032,8 @@ class Run:
                             if record.get('node_limit_reason') and record.get('reason') == record['node_limit_reason']:
                                 record['reason'] = None   # a later worker of the node did the work: the stop is in the worker's record only
                             record.pop('node_limit_reason', None)
+                    if accepted and node_id in self.compared_nodes:
+                        self.note_tree(node_id)
                     self.save_state()
         if self.halt:
             return self.halt   # 'stopped_by_human' or 'no_answer_from_human'

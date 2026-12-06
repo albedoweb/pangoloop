@@ -21,7 +21,7 @@ import signal
 import subprocess
 import time
 
-from pangoloop import children, config, leftovers as left, resume, slots, slottrees
+from pangoloop import children, config, containers, leftovers as left, resume, slots, slottrees
 
 Report = tuple[int, list[str], list[str]]
 
@@ -227,7 +227,7 @@ def stop(folder: str, wait: float = 30.0) -> Report:
         return 2, [], [f'pangoloop: cannot stop: {folder} is not a run folder with a state file']
     held = _live_engine(folder)   # one look: the process that is signalled is the one that was proven alive (a second look could find the lock of another engine)
     if not held:
-        return 0, ['the run is not running; nothing to stop'], []
+        return 0, ['the run is not running; nothing to stop'] + remove_containers_of(state, folder), []
     pid, started = held.get('pid'), held.get('process_started')
     if not started:
         return 1, [], [f'pangoloop: the lock of the run names process {pid} but records no start time, so it cannot be proven '
@@ -242,7 +242,19 @@ def stop(folder: str, wait: float = 30.0) -> Report:
     if resume.process_alive(pid, started):
         return 1, lines, [f'pangoloop: process {pid} could not be stopped']
     code, more, errors = cleanup(folder, leftovers=_leftovers_end())   # `[limits] leftovers = "end"`: the processes the run left are ended now, and what is still alive is said
+    more = more + remove_containers_of(state, folder)
     return (0 if code == 0 else code), lines + more + ['the run is stopped'], errors
+
+
+def remove_containers_of(state: dict, folder: str) -> list[str]:
+    """The containers labelled with the run (`[container]`, pangoloop/containers.py) are removed; a line says how many. [] without `[container]`."""
+    try:
+        cfg = config.load(check_engine=False)
+    except SystemExit:
+        return []
+    name = str(state.get('run') or os.path.basename(folder.rstrip(os.sep)))
+    found = containers.remove_run(cfg, name) + containers.remove_worker_boxes_of_run(cfg, os.path.dirname(os.path.abspath(folder.rstrip(os.sep))), name)
+    return [f'removed {found} container{"" if found == 1 else "s"} of the run'] if found else []
 
 
 def _leftovers_end() -> bool:

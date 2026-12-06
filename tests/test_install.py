@@ -143,7 +143,7 @@ class EngineMinimum(unittest.TestCase):
 
     def test_lower_equal_and_higher_versions(self):
         for minimum, accepted in (('0.1.0', True), ('0.2.0', True), ('0.2.1', True), ('0.2', True), ('0.2.1.0', True), ('0.2.2', True),
-                                  ('0.3.0', True), ('0.3.1', True), ('0.3.2', True), ('0.3.3', True), ('0.3.4', True), ('0.3.5', True), ('0.3.6', True), ('0.3.7', True), ('0.3.8', True), ('0.3.9', True), ('0.3.10', True), ('0.3.11', True), ('0.3.12', True), ('0.3.13', True), ('0.3.14', True), ('0.3.15', True), ('0.3.16', True), ('0.3.17', True), ('0.3.19', True), ('0.3.20', False), ('0.4.0', False), ('0.10.0', False), ('1', False), ('1.0.0', False)):
+                                  ('0.3.0', True), ('0.3.1', True), ('0.3.2', True), ('0.3.3', True), ('0.3.4', True), ('0.3.5', True), ('0.3.6', True), ('0.3.7', True), ('0.3.8', True), ('0.3.9', True), ('0.3.10', True), ('0.3.11', True), ('0.3.12', True), ('0.3.13', True), ('0.3.14', True), ('0.3.15', True), ('0.3.16', True), ('0.3.17', True), ('0.3.19', True), ('0.3.20', True), ('0.3.21', False), ('0.4.0', False), ('0.10.0', False), ('1', False), ('1.0.0', False)):
             self.project(f'[engine]\nminimum = "{minimum}"\n')
             done = self.command('config')
             self.assertEqual(done.returncode, 0 if accepted else 2, (minimum, done.stderr))

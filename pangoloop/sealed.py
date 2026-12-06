@@ -513,6 +513,26 @@ def failed_seals() -> list[str]:
         return sorted(os.listdir(folder))
 
 
+def unsealed_by_ruling(store: str, key: str) -> dict | None:
+    """The record of a ruling that dropped the last test of the key (`{when, reason, file}`) while the key still holds no test, else None."""
+    if key_state(store, key) == 'gone':
+        return None
+    found = read_manifest(store, key).get('unsealed')
+    return found if isinstance(found, dict) and not key_files(store, key) else None
+
+
+def note_amended(key: str, entry: dict) -> None:
+    """Adds one record of an amendment by a ruling (`queue rule --amend-test`: who, why, which run, which files changed) to the key's manifest."""
+    check_key(key)
+    store = existing_store()
+    if store is None or key_state(store, key) == 'gone':
+        raise Refused(f'there is no key {key} in the store')
+    with locked(store, key):
+        manifest = read_manifest(store, key)
+        manifest.setdefault('amended', []).append(entry)
+        _write_json(manifest_path(store, key), manifest)
+
+
 def key_files(store: str, key: str) -> list[str]:
     """The names of a key's files as sealed (relative paths, sorted; the moved run folders are not files of the key). Opens the key
     under its lock for the moment it takes to list it; a key that is gone has none."""
@@ -538,10 +558,11 @@ def listing(names: bool = False) -> list[dict]:
     return items
 
 
-def drop(key: str, path: str | None, reason: str, allow_empty: bool = False) -> str:
+def drop(key: str, path: str | None, reason: str, allow_empty: bool = False, unsealed: bool = False) -> str:
     """Removes the key, or one file of it, and records the reason and the time in the manifest (for one file also its path,
     which is then no secret). A file that is not in the key is refused with the names the key holds; the last file of a key is
-    refused unless `allow_empty` (a key with no file makes the hidden command run on nothing)."""
+    refused unless `allow_empty` (a key with no file makes the hidden command run on nothing). `unsealed` (a ruling of the queue that
+    drops the last test) marks the emptied key in its manifest (`unsealed`), so that `sealed run` on it passes and says `unsealed by ruling`."""
     check_key(key)
     if not reason.strip():
         raise Refused('--reason needs a sentence: why is this being removed?')
@@ -572,6 +593,8 @@ def drop(key: str, path: str | None, reason: str, allow_empty: bool = False) -> 
             os.remove(target)
             entry['path'] = relative
             manifest['files'] = max(0, int(manifest.get('files', 1)) - 1)
+            if unsealed and not held[1:]:
+                manifest['unsealed'] = entry['unsealed'] = {'when': entry['when'], 'reason': entry['reason'], 'file': relative}
         else:
             entry['key'] = key
             rmtree_force(folder)
@@ -827,6 +850,11 @@ def run(key: str, command: list[str], at: str | None, withs: list[str], tail: in
     if store is None or key_state(store, key) == 'gone':
         raise Refused(f'there is no key {key} in the store; `pangoloop sealed list` shows the keys, `pangoloop sealed put` '
                       'makes one')
+    ruled = unsealed_by_ruling(store, key)
+    if ruled:   # the last test was dropped by a ruling: nothing is left to run, and the node that runs the set is accepted with this word
+        print(f'pangoloop sealed: unsealed by ruling: the last test of the key was dropped ({ruled.get("file")}: {ruled.get("reason")}); '
+              'there is no sealed test to run, so this check passes', flush=True)
+        return 0
     sweep(store)
     from pangoloop import project as project_module, slots as slots_module, slottrees
     runs = project_module.folder(project_root(), 'runs')

@@ -592,7 +592,7 @@ class Templates(unittest.TestCase):
         done = h.pangoloop('init', cwd=folder)
         self.assertEqual(done.returncode, 0, done.stderr)
         templates = os.path.join(folder, '.pangoloop', 'templates')
-        self.assertEqual(sorted(name for name in os.listdir(templates) if name != 'README.md'), ['code-seal.md', 'code.md', 'experiment.md', 'merge-clean.md', 'merge-conflict.md'])
+        self.assertEqual(sorted(name for name in os.listdir(templates) if name != 'README.md'), ['code-seal.md', 'code-simple.md', 'code.md', 'experiment.md', 'merge-clean.md', 'merge-conflict.md'])
         with open(os.path.join(templates, 'README.md')) as handle:
             self.assertIn('exist at\nthe base', handle.read())
         for name in ('hidden-test-writer', 'test-writer', 'researcher', 'merger'):

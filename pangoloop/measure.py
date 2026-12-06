@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-from pangoloop import tasks
+from pangoloop import config, containers, tasks
 
 VALUE_LINE = re.compile(r'^VALUE[ \t]+([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)[ \t]*$')
 
@@ -82,11 +82,24 @@ def measure(task_path: str, number: int, out: str | None = None, environ: dict |
         return 1, [f'requirement {number} is not a `[measured]` one, so there is nothing to measure']
     seed_base = secrets.randbelow(2 ** 31)
     env = dict(environ, PANGOLOOP_SEED_BASE=str(seed_base), PANGOLOOP_N=str(item.n))
-    code, stdout, stderr, seconds = run_command(item.command, env, task.measure_minutes)
+    try:
+        cfg = config.load(environ, check_engine=False)
+    except SystemExit as stop:
+        return 1, [str(stop.code)]
+    boxed = containers.maybe_run(cfg, 'measure', item.command, os.getcwd(), env, task.measure_minutes * 60, environ.get('PANGOLOOP_RUN') or 'measure')
+    if boxed is None:
+        code, stdout, stderr, seconds = run_command(item.command, env, task.measure_minutes)
+        box = None
+    else:   # `[container] applies` has `measure`: the command ran in the project's container (pangoloop/containers.py), its output is one stream
+        code, stdout, seconds, box = boxed
+        stderr = ''
+        code = None if code == containers.TIMEOUT_EXIT else code
     seconds = round(seconds)
     shown = re.sub(r'^\[\w+\][ \t]*', '', item.text.split('\n')[0])
     record = {'item': number, 'text': shown, 'value': None, 'n': item.n, 'seed_base': seed_base, 'band': list(item.band), 'seconds': seconds,
               'inside': None, 'outside_by': None, 'command': item.command, 'exit': code}
+    if box is not None:
+        record['container'] = box
     lines: list[str] = []
     value = None
     found = VALUE_LINE.match(last_line(stdout)) if code is not None else None
@@ -272,8 +285,9 @@ def shape_plan(text: str, task, base: str | None, test_paths: list) -> str:
         return text
     measured = [item for item in task.criteria if item.kind == 'measured']
     judged = [item for item in task.criteria if item.kind == 'judged']
+    observed = [item for item in task.criteria if item.kind in ('interface', 'judged')]   # what the acceptor looks at (pangoloop/acceptor.py)
     guarded = bool(task.measure_paths or test_paths) and bool(base)
-    if not (measured or judged or guarded or task.measure_paths or task.tests_may_change):
+    if not (measured or judged or observed or guarded or task.measure_paths or task.tests_may_change):
         return text
     lines = text.split('\n')
     card = shlex.quote(os.path.abspath(task.path)) if task.path else '<task file>'
@@ -304,6 +318,24 @@ def shape_plan(text: str, task, base: str | None, test_paths: list) -> str:
                     if 'checks' in names:
                         lines[other] = '- depends_on: ' + ', '.join('measured' if name == 'checks' else name for name in names)
             lines[found[1]:found[1]] = node
+    if observed:
+        tail = 'measured' if measured else 'checks'
+        found = _block(lines, tail)
+        if found:
+            node = ['### acceptance', '- label: The requirements an independent acceptor observes', '- kind: acceptor', '- category: acceptor',
+                f'- depends_on: {tail}', '- write_scope: nothing', f'- card: {os.path.abspath(task.path) if task.path else "<task file>"}',
+                '- TASK: the engine runs an acceptor that has not seen the work: it writes a scenario for the `[interface]` requirements of the card, '
+                'runs it with `pangoloop task observe`, and gives a verdict on each, with the observations behind it. A requirement it finds not '
+                'met goes to a judge, and one the judge puts on the code is repaired once and observed again; a `[judged]` requirement is only '
+                'seen and recorded for the owner.',
+                '- DELIVERABLE: every `[interface]` requirement is met by observation.', '- SCOPE: the whole repository, read only.',
+                '- VERIFY: the verdicts in acceptance.json of the run folder.', '- STOP WHEN: every `[interface]` requirement has a verdict met.', '']
+            for other in range(found[1], len(lines)):   # a node that waited for `tail` now waits for `acceptance`
+                if lines[other].startswith('- depends_on: '):
+                    names = [name.strip() for name in lines[other][len('- depends_on: '):].split(',')]
+                    if tail in names:
+                        lines[other] = '- depends_on: ' + ', '.join('acceptance' if name == tail else name for name in names)
+            lines[found[1]:found[1]] = node
     notes = []
     if measured or judged:
         kinds = ' and '.join(f'a `[{word}]` requirement' for word, items in (('measured', measured), ('judged', judged)) if items)
@@ -315,6 +347,9 @@ def shape_plan(text: str, task, base: str | None, test_paths: list) -> str:
     if measured:
         review.append('The measured requirements are decided by the node `measured`, with numbers the engine measured; do not decide them by reading, '
                       'and do not ask for the numbers.')
+    if any(item.kind == 'interface' for item in observed):
+        review.append('The `[interface]` requirements are decided by the node `acceptance`, by an independent observation of the running product; '
+                      'do not decide them by reading, and do not ask for the observations.')
     if judged:
         review.append('A `[judged]` requirement gets a verdict line marked `for the owner`; it does not change your verdict, and the owner decides it.')
     _add_to_task(lines, 'review', review)

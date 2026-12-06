@@ -2,7 +2,7 @@
 
     pangoloop queue submit <task file>        pangoloop queue status [--json [--full]]   pangoloop queue asks [--json]
     pangoloop queue answer <ask> --text ...   pangoloop queue retry <ask>   pangoloop queue hold|release|cancel <id>   pangoloop queue asks --wait
-    pangoloop queue return <id> --reason ...  pangoloop queue rule <id> --drop-test <file> --reason ... | --retry [--reason ...] | --resume
+    pangoloop queue return <id> --reason ...  pangoloop queue rule <id> --drop-test <file> --reason ... | --amend-test --reason ... | --retry [--reason ...] | --resume
     pangoloop queue pause|unpause|drain       pangoloop queue done <id>              pangoloop queue plan <task file>
     pangoloop queue serve [--once]            pangoloop queue ledger [--json]
 
@@ -45,7 +45,7 @@ import time
 from datetime import datetime, timezone
 
 import pangoloop
-from pangoloop import children, config, costs, detach, isolation, killpoint, lifecycle, paths, preflight, readgate, requests, resume, sealed, slots, status, store, taskstages, tasks
+from pangoloop import acceptor, children, config, costs, detach, isolation, killpoint, lifecycle, paths, preflight, readgate, requests, resume, sealed, slots, status, store, taskstages, tasks
 
 STATUS_VERSION = 2   # 2: the state `blocked` (a task that only waits), `reading` and `sealing` mean a live reader or seal run; `baseline` has the source
 ASKS_VERSION = 1
@@ -59,7 +59,7 @@ WORK = ('sealing', 'running', 'waiting', 'verified', 'merging')   # states in wh
 RESET_RESULT = {'result_commit': None, 'result_branch': None, 'outcome': None, 'hidden_seen': None, 'merge': None, 'merge_failed': False,
                 'merge_error': None, 'merge_waiting': None, 'retry_at': 0, 'recheck': None, 'run_intent': None, 'stale_check': None,
                 'reason_kind': None, 'hidden_seen_nodes': None, 'hidden_seen_text': None, 'seen_accepted': None,
-                'hold_at_end': None, 'hold_reason': None, 'accepted_missed': None, 'measured': None}
+                'hold_at_end': None, 'hold_reason': None, 'accepted_missed': None, 'measured': None, 'acceptance': None}
 MERGE_NAMES = ('merge_task',)   # the function of pangoloop.taskmerge the queue calls (see merge_function)
 SEAL_TRIES = 2
 READ_ROUNDS = 2
@@ -987,6 +987,7 @@ class Queue:
         found_runs: dict[str, dict] = {}
         for name in names:
             folder = os.path.join(self.runs, name)
+            boxes = self.sweep_containers(name)
             state = resume.read_state(folder)
             if state is None:
                 continue
@@ -996,9 +997,18 @@ class Queue:
                 ended, _alone = leftovers.end(list(found))
                 for label in ended:
                     self.say(f'queue: leftover sweep ended {label} of the run {name}')
-            alive = sum(1 for item in found if children.is_same_process(item))
+            alive = sum(1 for item in found if children.is_same_process(item)) + boxes
             found_runs[name] = {'alive': alive, 'ended': len(ended)}
         self.save_sweep(found_runs)
+
+    def sweep_containers(self, name: str) -> int:
+        """The containers (`[container]`) still labelled with an ended run are removed; how many there were, counted in the run's `alive`."""
+        from pangoloop import containers
+        found = containers.remove_run(self.cfg, name) if self.cfg.container else 0
+        found += containers.remove_worker_boxes_of_run(self.cfg, self.runs, name)   # a worker's containers (`[runner.hermes] profiles`) on the trees of the run
+        if found:
+            self.say(f'queue: leftover sweep removed {found} container{"" if found == 1 else "s"} of the run {name}')
+        return found
 
     def sweep_trees(self, folder: str, state: dict, name: str) -> list[str]:
         """The trees of an ended run for the sweep. A slot's trees belong to the run only while no other run claims the slot: the next run's own
@@ -1804,7 +1814,7 @@ class Queue:
                        dict(facts, verdict='no outcome'), expect=('running',))
             return
         facts.update(result_commit=found.get('commit'), result_branch=found.get('branch'), outcome=found.get('outcome'),
-                     hidden_seen=found.get('hidden_seen'), measured=found.get('measured'), verified_by_run=name)
+                     hidden_seen=found.get('hidden_seen'), measured=found.get('measured'), acceptance=found.get('acceptance'), verified_by_run=name)
         if found.get('hidden_seen') == 'yes' and not view.facts.get('seen_accepted'):
             # a worker used the hidden tests: the pass proves less, and a person judges it before the result merges (the branch stays)
             sentence = taskstages.hidden_seen_sentence(name, found.get('hidden_seen_text', ''), found.get('outcome') if view.facts.get('type') == 'experiment' else None)
@@ -2173,6 +2183,8 @@ def missing_templates(queue: Queue, task_types) -> list[str]:
             name = taskstages.TEMPLATE_OF.get((kind, stage))
             if name and name not in names:
                 names.append(name)
+        if kind == 'code' and queue.cfg.tasks.get('seal') == 'off' and taskstages.SIMPLE_TEMPLATE not in names:
+            names.append(taskstages.SIMPLE_TEMPLATE)   # a project that turned the seal off runs its code tasks through this one
     if queue.merging_on() and task_types:
         for name in ('merge-clean.md', 'merge-conflict.md'):   # the names pangoloop/taskmerge.py uses
             if name not in names:
@@ -2246,7 +2258,8 @@ def submit(queue: Queue, path: str, by: str) -> list[str]:
     fault = taskstages.missing_branch(queue.root, queue.settings['main_branch'])
     if fault:
         raise QueueError(fault, 1)
-    place = taskstages.no_place_for_new_tests(queue.root, task, queue.cfg) or taskstages.path_in_excluded(task, queue.cfg)
+    place = (taskstages.no_place_for_new_tests(queue.root, task, queue.cfg) or taskstages.path_in_excluded(task, queue.cfg)
+             or taskstages.no_acceptance_tools(task, queue.cfg))
     if place:
         raise QueueError(place, 2)
     lost = taskstages.section_faults(queue.root, task, queue.cfg, queue.merging_on())
@@ -2797,9 +2810,109 @@ def rule_allow_write(queue: Queue, view: View, raw: list, reason: str | None, by
     return lines
 
 
+def run_resumable(folder: str) -> bool:
+    """Whether the run of a failed task can go on from where it stopped (`pangoloop resume`): its trees are still there."""
+    state = resume.read_state(folder)
+    workspace = (state or {}).get('workspace')
+    return bool(state) and bool(workspace) and os.path.isdir(workspace) and not state.get('trees_released')
+
+
+def resume_failed_run(queue: Queue, view: View, name: str, by: str, sentence: str, facts: dict) -> None:
+    """The run of a failed task goes on (`pangoloop resume`, the nodes it accepted are kept) and the task is `running` again; the sentence and the
+    facts are the event's. The caller has checked `run_resumable`."""
+    ok, text = queue.resume_detached(name, task_type=view.facts.get('type'))
+    if not ok:
+        raise QueueError(f'the run {name} could not be resumed: {text}')
+    if append_event(view.id, view.revision, 'running', by, sentence, dict({'run': name, 'resumes': view.facts.get('resumes', 0), 'recheck': None}, **facts),
+                    expect=['failed']) is None:
+        raise QueueError(f'the task {view.id} changed state meanwhile; the run {name} was resumed and is not watched')
+    record(queue.root, view.id)
+
+
+def rule_amend_test(queue: Queue, view: View, reason: str | None, by: str) -> list[str]:
+    """`queue rule <id> --amend-test --reason ...`: a hidden test contradicts the card and nobody who may read it can say what to change. The
+    ruling says what the test must do instead; the engine runs the re-seal step (`taskstages.reseal`: a writer of the hidden-test role amends
+    the sealed set, a reader gives PASS or FAIL on the change) and, on PASS, replaces the sealed set; the coder and the manager never see the text.
+    A task `waiting` on a request of its run: the open requests are answered with the ruling and the run goes on, so its hidden node runs again.
+    A task `failed` after a run: the same run goes on from its kept trees, with the same result. On FAIL the set is as it was and the ask stays open."""
+    task_id, facts = view.id, view.facts
+    if not reason or not reason.strip():
+        raise QueueError('--amend-test needs --reason: what must the test do instead?')
+    reason = ' '.join(reason.split())
+    if facts.get('type') != 'code':
+        raise QueueError(f'--amend-test is for a code task: an experiment has no hidden test file; `queue rule {task_id} --retry` runs the task again')
+    if view.state not in ('waiting', 'failed'):
+        raise QueueError(f'the task {task_id} is {view.state}; --amend-test is for a task that waits on a request of its run or failed after a run')
+    name = facts.get('run') if view.state == 'waiting' else facts.get('failed_run')
+    if view.state == 'failed' and (not name or facts.get('reason_kind') == 'hidden_seen' or facts.get('merge')):
+        raise QueueError(f'the task {task_id} failed, but not in a work run (the run is `{name or "none"}`; a held-back result or a merge is not what an '
+                         'amended test changes): use `rule --retry` or the ruling that fits that failure')
+    folder = os.path.join(queue.runs, name or '')
+    if not name or not os.path.isdir(folder):
+        raise QueueError(f'the run {name} of the task {task_id} is not in the runs folder; nothing to go on with: `queue rule {task_id} --retry`')
+    if view.state == 'waiting' and status.engine_alive(folder):
+        raise QueueError(f'the engine of the run {name} is still alive; amend the test after it stops')
+    if view.state == 'failed' and not run_resumable(folder):
+        raise QueueError(f'the trees of the run {name} are gone, so the same run cannot go on with an amended test; nothing was changed: `queue rule {task_id} --retry`')
+    number = facts.get('amend_runs', 0) + 1
+    append_event(task_id, view.revision, None, by, f'rule --amend-test: the re-seal run reseal-{view.key}-{number} starts, by {by}: {reason}', {'amend_runs': number})
+    record(queue.root, task_id)
+    captured: list = []
+    try:
+        outcome = taskstages.reseal(view.path, reason, number, queue.run_env(), captured)
+    except Exception as error:   # noqa: BLE001 (a refusal, a git error, a lock: the reason is written whatever it is)
+        sentence = ' | '.join(error.lines) if isinstance(error, taskstages.StageError) else f'{type(error).__name__}: {facts_text(error, 400)}'
+        append_event(task_id, view.revision, None, by, f'rule --amend-test: refused or failed: {facts_text(sentence, 500)}; the sealed set is as it was', {'refused': True})
+        record(queue.root, task_id)
+        raise QueueError(f'rule --amend-test: {facts_text(sentence, 400)} (written to the task\'s events); the sealed set is as it was') from None
+    entry = {'at': iso(time.time()), 'by': by, 'reason': reason, 'run': outcome.facts.get('run'), 'verdict': outcome.facts.get('verdict'),
+             'files': outcome.facts.get('changed') or [], 'attempt': number}
+    log = list(facts.get('amended_tests') or []) + [entry]
+    if outcome.code:
+        append_event(task_id, view.revision, None, by, f'rule --amend-test: the reader said FAIL; the sealed set is as it was and the ask stays open ({reason})',
+                     {'amended_tests': log})
+        record(queue.root, task_id)
+        raise QueueError(f'the amendment of {task_id} did not pass its reader (run {entry["run"]}); the sealed set is as it was and the ask stays open; '
+                         'say it differently with another `--amend-test`, or judge it otherwise (`--retry`, `--drop-test`)\n' + '\n'.join(outcome.lines))
+    changed = ', '.join(entry['files']) or 'the set'
+    try:   # the ruling, the verdict and the replacement, kept in the key's own manifest too (the file names are no secret)
+        sealed.note_amended(view.key, {'at': entry['at'], 'by': by, 'reason': reason, 'run': entry['run'], 'verdict': 'PASS', 'files': entry['files']})
+    except sealed.Refused:
+        pass
+    sentence = (f'rule --amend-test: the sealed set was amended by the ruling of {by} ({reason}); the reader said PASS; replaced: {changed} '
+                f'(run {entry["run"]})')
+    if view.state == 'failed':
+        resume_failed_run(queue, view, name, by, sentence + f'; the run {name} goes on and its hidden node runs again', {'amended_tests': log})
+        return [f'{task_id}: the sealed set is amended ({changed}); the reader said PASS', f'{task_id}: failed -> running; the run {name} goes on, '
+                'its accepted nodes are kept and the hidden node runs again']
+    append_event(task_id, view.revision, None, by, sentence, {'amended_tests': log})
+    record(queue.root, task_id)
+    note = (f'The coordinator ruled that a hidden test was wrong ({reason}). The engine amended the sealed tests as the ruling says and a reader passed the '
+            'change; you cannot see them. Do not look for them. Run the project\'s own checks, finish your work, and the engine runs the hidden check again.')
+    lines = [f'{task_id}: the sealed set is amended ({changed}); the reader said PASS']
+    for request in requests.open_requests(folder):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = requests.cmd_answer(folder, request['id'], note, abort=False, by=by if by in requests.BY_CHOICES else 'coordinator', err=err, unfreeze=None)
+        if code:
+            lines.append(f'the request {name}:{request["id"]} was not answered ({err.getvalue().strip() or code}): `queue answer {name}:{request["id"]} --text ...`')
+        else:
+            append_event(task_id, view.revision, None, by, f'answered the request {request["id"]} of {name} by the ruling', {'answered_request': request['id'], 'answered_run': name})
+            lines.append(f'the request {name}:{request["id"]} is answered by the ruling')
+    queue.load()
+    fresh = queue.views[task_id]
+    if fresh.state == 'waiting' and not requests.open_requests(folder):
+        queue.resume_task(fresh, f'{by} amended the hidden test; the run goes on and its hidden node runs again', ('waiting',))
+        lines.append(f'{task_id}: waiting -> running (the run {name} was resumed)')
+    return lines
+
+
 def rule(queue: Queue, task_id: str, drop_test: str | None, retry: bool, reason: str | None, by: str, accept: bool = False,
-         accept_reading: bool = False, recheck: bool = False, accept_missed: bool = False, allow_write: list | None = None) -> list[str]:
+         accept_reading: bool = False, recheck: bool = False, accept_missed: bool = False, allow_write: list | None = None,
+         amend_test: bool = False) -> list[str]:
     view = need(queue, task_id)
+    if amend_test:
+        return rule_amend_test(queue, view, reason, by)
     if allow_write is not None:
         return rule_allow_write(queue, view, allow_write, reason, by)
     if accept_missed:
@@ -2838,16 +2951,36 @@ def rule(queue: Queue, task_id: str, drop_test: str | None, retry: bool, reason:
         state = resume.read_state(folder)
         if state is None:
             raise QueueError(f'the run {name} is not in the runs folder; there is no result to check again')
-        commit = commit_work(state, name)
-        if commit is None:
+        store_path = sealed.existing_store()
+        try:
+            held = sealed.key_files(store_path, view.key) if store_path else []
+            last = bool(drop_test) and held == [sealed.relative_path(drop_test)]
+        except sealed.Refused:
+            last = False
+        goes_on = last and run_resumable(folder)   # the last test: the same run goes on and its hidden node is accepted as unsealed by the ruling
+        commit = None if goes_on else commit_work(state, name)
+        if commit is None and not goes_on:
             raise QueueError(f'the run {name} left no work (no result commit and an empty workspace): there is nothing to check again; '
                              'use `rule --retry`')
         plan = final_plan(ctx)
         try:
-            said = sealed.drop(view.key, drop_test, reason)
+            said = sealed.drop(view.key, drop_test, reason, allow_empty=last, unsealed=last)
         except sealed.Refused as refusal:
             raise QueueError(f'pangoloop sealed: {refusal}') from None
         dropped = True
+        if last:
+            started['unsealed_by_ruling'] = {'at': iso(time.time()), 'by': by, 'reason': reason.strip(), 'file': drop_test, 'run': name}
+            said += '; it was the last test: the hidden check is unsealed by ruling'
+        if goes_on:
+            ok, text = queue.resume_detached(name, task_type=view.facts.get('type'))
+            if not ok:
+                raise QueueError(f'{said}; the run could not be resumed: {text}')
+            if append_event(task_id, view.revision, 'running', by, f'rule: {drop_test} dropped, the last sealed test ({reason.strip()}); the hidden node is accepted '
+                            f'as unsealed by ruling and the run {name} goes on (its review runs)',
+                            dict({'run': name, 'resumes': view.facts.get('resumes', 0), 'recheck': None}, **started), expect=['failed']) is None:
+                raise QueueError(f'the task {task_id} changed state meanwhile; the run {name} was resumed and is not watched')
+            record(queue.root, task_id)
+            return [said, f'{task_id}: failed -> running; the run {name} goes on from its kept trees, the hidden node is unsealed by ruling and the review runs']
         number = view.facts.get('rechecks', 0) + 1
         rname, rbranch = f'final-{view.key}-{number}', f'final/{view.key}-{number}'
         taskstages.refuse_taken_name(ctx, rname, rbranch, 'seal')
@@ -2892,6 +3025,17 @@ def dispatcher_info() -> dict:
     return {'running': running, 'pid': (info or {}).get('pid') if running else None, 'started': (info or {}).get('started') if running else None}
 
 
+def sealed_ruling_lines(item: dict) -> list[str]:
+    """The words of the rulings that changed a task's sealed set: the hidden check unsealed because the last test was dropped, and the amendments."""
+    found = []
+    ruled = item.get('unsealed_by_ruling')
+    if ruled:
+        found.append(f'hidden tests: unsealed by ruling ({ruled.get("file")} was the last test; dropped by {ruled.get("by")}: {ruled.get("reason")})')
+    for entry in item.get('amended_tests') or []:
+        found.append(f'hidden tests: amended by ruling of {entry.get("by")} ({entry.get("verdict")}; {", ".join(entry.get("files") or []) or "no change"}): {entry.get("reason")}')
+    return found
+
+
 def widened_line(entry: dict) -> str:
     """The words of a ruling that widened a write scope, as status, the ledger and the page say them."""
     return f'write scope widened by {entry.get("by")}: {", ".join(entry.get("paths") or [])} ({entry.get("reason")})'
@@ -2911,7 +3055,8 @@ def judge_advice(view: View) -> str:
     if facts.get('reason_kind') == 'hidden_seen':
         return (f'Judge it: `queue rule {view.id} --accept --reason ...` records that you accept the result and lets it merge, '
                 f'`queue rule {view.id} --retry` runs the task again, or `queue return {view.id} --reason ...` stops it (then submit a higher revision)')
-    return (f'Judge it: `queue rule {view.id} --drop-test <file> --reason ...`, `queue rule {view.id} --retry`'
+    return (f'Judge it: `queue rule {view.id} --drop-test <file> --reason ...`, `queue rule {view.id} --amend-test --reason ...` (the hidden test is wrong and '
+            f'must do something else: the engine amends it, nobody reads it), `queue rule {view.id} --retry`'
             + (f', `queue rule {view.id} --recheck --reason ...` (the failed final checks again on the same result, no worker; at most {RECHECK_LIMIT} times)'
                if facts.get('recheckable') else '')
             + (f', `queue rule {view.id} --resume {facts["limit_stop"]["flag"]} N` (the same run goes on; its accepted nodes are kept)'
@@ -3119,8 +3264,9 @@ def _status_data(queue: Queue) -> dict:
                 'outcome': view.facts.get('outcome') if view.facts.get('type') == 'experiment' else None,
                 'rechecked': [entry for entry in view.facts.get('rechecked') or [] if entry.get('attempt') == view.facts.get('attempt', 1)] or None,
                 'merge_checks_failed_once': view.facts.get('merge_checks_failed_once'),
-                'accepted_missed': view.facts.get('accepted_missed'),
+                'accepted_missed': view.facts.get('accepted_missed'), 'acceptance': view.facts.get('acceptance'),
                 'allowed_write': view.facts.get('allowed_write') or [],
+                'unsealed_by_ruling': view.facts.get('unsealed_by_ruling'), 'amended_tests': view.facts.get('amended_tests') or [],
                 'verified_by': view.facts.get('verified_by_run') if view.state in ('verified', 'merging', 'done') and view.facts.get('recheck_of') else None,
                 'first_run': view.facts.get('recheck_of') if view.state in ('verified', 'merging', 'done') and view.facts.get('verified_by_run') else None,
                 'held_reason': view.facts.get('hold_reason') if view.state == 'held' or view.facts.get('hold_at_end') else None,
@@ -3149,6 +3295,33 @@ def _status_data(queue: Queue) -> dict:
             'running': sum(1 for item in listing if item['state'] == 'running'), 'asks': asks_data(queue), 'tasks': listing,
             'isolation': {'mode': queue.cfg.isolation['mode'], 'sentences': [item['sentence'] for item in queue.isolation_found]},
             **parked_data(queue)}
+
+
+def add_owner_facts(queue: Queue, data: dict) -> dict:
+    """`queue status` (text and --json): each task gets `timing`, `judged` and `retries` (pangoloop/queuedata.py `owner_facts`)."""
+    from pangoloop import queuedata
+    with resume.liveness_memo():
+        return queuedata.add_owner_facts(queue, data)
+
+
+def owner_lines(item: dict) -> list[str]:
+    """The lines of the text status that belong to the owner's comparison: the time and tokens of the task's latest revision, the
+    `[judged]` items with what the acceptor saw, and the check retries of its last run."""
+    lines = []
+    shown = (item.get('timing') or [{}])[-1].get('line')
+    if shown:
+        lines.append(shown)
+    if item.get('judged'):
+        lines.append('for the owner (judged, seen by the acceptor):')
+        for found in item['judged']:
+            lines.append(f"  {found.get('item') or '?'}: {facts_text(str(found.get('saw') or 'no sentence kept'), 200)}"
+                         + (f" (observation {', '.join(str(one) for one in found['observations'])})" if found.get('observations') else ''))
+    retries = item.get('retries')
+    if retries and retries.get('count'):
+        lines.append(f"retries: {retries['count']}" + (f" (passed on retry: {', '.join(retries['passed_on_retry'])})" if retries.get('passed_on_retry') else ''))
+    for wrong in (item.get('timing') or [{}])[-1].get('who_was_wrong') or []:
+        lines.append('wrong: ' + (f"requirement {wrong['item']}" if wrong['source'] == 'acceptance' else f"review of {wrong['node']}") + f": {wrong['who']}")
+    return lines
 
 
 def page_data(queue: Queue, now: float | None = None) -> dict:
@@ -3272,10 +3445,15 @@ def show_status(data: dict) -> list[str]:
             lines.append(f'  {item["id"]} r{item["revision"]}  {word:<9} since {item["since"]}  {facts_text(item["last_event"]["why"] or "", 140)}')
             if item.get('seal_base'):
                 lines.append(f'      sealed on {item["seal_base"][:10]}')
+            lines += [f'      {text}' for text in owner_lines(item)]
             for allowed in item.get('allowed_write') or []:
                 lines.append(f'      {widened_line(allowed)}')
+            for line in sealed_ruling_lines(item):
+                lines.append(f'      {line}')
             if item.get('accepted_missed') and state in ('verified', 'merging', 'done'):
                 lines.append(f'      outcome missed; the whole result accepted by {item["accepted_missed"].get("by")}: {item["accepted_missed"].get("reason")}')
+            if item.get('acceptance'):
+                lines.append('      ' + acceptor.summary_line(item['acceptance']))
             if item.get('verified_by') and item.get('first_run') and item['verified_by'].startswith('final-'):   # the first run stays as it ended
                 lines.append(f'      verified by {item["verified_by"]}; the first run {item["first_run"]} ended not verified')
             if item.get('alive') is not None:
@@ -3537,6 +3715,8 @@ def ledger(queue: Queue) -> dict:
         item['verified_by'], item['first_run'] = verified, facts.get('recheck_of') if verified else None
         item['accepted_missed'] = facts.get('accepted_missed')
         item['allowed_write'] = facts.get('allowed_write') or []
+        item['unsealed_by_ruling'] = facts.get('unsealed_by_ruling')
+        item['amended_tests'] = facts.get('amended_tests') or []
         item['experiment_outcome'] = facts.get('outcome') if facts.get('type') == 'experiment' else None   # `outcome` of the row is how the task ended
         per_task.append(item)
     by_outcome: dict = {}
@@ -3602,7 +3782,8 @@ def show_ledger(data: dict) -> list[str]:
                      f'  repairs {item["repair_rounds"] if item["repair_rounds"] is not None else "-"}  attempts {item["attempts"] or "-"}'
                      + (f'  verified by {item["verified_by"]}; the first run {item["first_run"]} ended not verified' if item.get('verified_by') else '')
                      + (f'  outcome missed; the whole result accepted by {item["accepted_missed"].get("by")}: {item["accepted_missed"].get("reason")}' if item.get('accepted_missed') else '')
-                     + ''.join(f'  {widened_line(entry)}' for entry in item.get('allowed_write') or []))
+                     + ''.join(f'  {widened_line(entry)}' for entry in item.get('allowed_write') or [])
+                     + ''.join(f'  {line}' for line in sealed_ruling_lines(item)))
     for item in data['dropped_tests']:
         lines.append(f'  dropped test: {item["file"]} of {item["id"]} r{item["revision"]} ({item["at"]}): {item["reason"]}')
     return lines
@@ -3637,7 +3818,12 @@ Every command that changes something takes --by <name> (default main-agent), whi
   return <id> --reason TEXT     stop its run; state returned; a higher revision starts afresh
   rule <id> --drop-test <file> --reason TEXT
                                 a failed task whose hidden test was wrong: remove that file from the sealed set and run the final checks
-                                again on the same result
+                                again on the same result; when it was the last sealed test the hidden check is `unsealed by ruling` and
+                                the same run goes on (its review runs)
+  rule <id> --amend-test --reason TEXT
+                                a task that waits on a request of its run, or failed, because a hidden test contradicts the card: REASON says what the
+                                test must do instead; the engine has a writer amend the sealed set and a reader pass the change (nobody who
+                                works on the task sees the tests), replaces the set on PASS, and the hidden node runs again; on FAIL the ask stays open
   rule <id> --recheck --reason TEXT
                                 a failed task whose final checks (the script node `final`: the project's checks, then the hidden tests) failed and
                                 every node before it passed: they run again on the same result (the same commit, no worker, no other node); at
@@ -3724,6 +3910,7 @@ def build_parser() -> argparse.ArgumentParser:
     item.add_argument('--accept', action='store_true')
     item.add_argument('--accept-reading', dest='accept_reading', action='store_true')
     item.add_argument('--accept-missed', dest='accept_missed', action='store_true')
+    item.add_argument('--amend-test', dest='amend_test', action='store_true')
     item.add_argument('--allow-write', dest='allow_write', action='append', metavar='PATH')
     item.add_argument('--resume', action='store_true')
     item.add_argument('--run-seconds', dest='run_seconds')
@@ -3784,7 +3971,7 @@ def main(argv: list[str]) -> int:
             if command == 'status':
                 if args.full and not args.json:
                     raise QueueError('`status --full` goes with --json (the text form has no more to say)', 2)
-                data = page_data(queue) if args.full else status_data(queue)
+                data = page_data(queue) if args.full else add_owner_facts(queue, status_data(queue))
                 print(json.dumps(data, indent=1) if args.json else '\n'.join(show_status(data)))
             elif command == 'asks':
                 if args.wait:
@@ -3830,13 +4017,14 @@ def main(argv: list[str]) -> int:
         elif command == 'done':
             lines = mark_done(queue, args.id, by)
         elif command == 'rule':
-            if bool(args.drop_test) + bool(args.retry) + bool(args.resume) + bool(args.accept) + bool(args.accept_reading) + bool(args.recheck) + bool(args.accept_missed) + bool(args.allow_write) != 1:
+            if bool(args.drop_test) + bool(args.retry) + bool(args.resume) + bool(args.accept) + bool(args.accept_reading) + bool(args.recheck) + bool(args.accept_missed) + bool(args.allow_write) + bool(args.amend_test) != 1:
                 raise QueueError('`rule` takes --drop-test <file> (with --reason), --retry, --recheck (with --reason), --accept (with --reason), '
-                                 '--accept-reading (with --reason), --accept-missed (with --reason), --allow-write PATH (with --reason) or --resume, one of them', 2)
+                                 '--accept-reading (with --reason), --accept-missed (with --reason), --allow-write PATH (with --reason), '
+                                 '--amend-test (with --reason) or --resume, one of them', 2)
             if args.resume:
                 lines = rule_resume(queue, args.id, args.run_seconds, args.max_cost_usd, args.reason, by)
             else:
-                lines = rule(queue, args.id, args.drop_test, args.retry, args.reason, by, args.accept, args.accept_reading, args.recheck, args.accept_missed, args.allow_write)
+                lines = rule(queue, args.id, args.drop_test, args.retry, args.reason, by, args.accept, args.accept_reading, args.recheck, args.accept_missed, args.allow_write, args.amend_test)
         elif command == 'pause':
             lines = pause(queue, by)
         elif command == 'drain':

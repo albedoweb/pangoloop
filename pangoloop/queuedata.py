@@ -106,7 +106,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from pangoloop import costs, report, resume, status, store, taskstages
+from pangoloop import costs, report, resume, status, store, taskstages, timing
 from pangoloop import queue as qmod
 from pangoloop.plan import kind_of, parse_nodes
 
@@ -538,6 +538,11 @@ def read_spans(view) -> list[dict]:
     return out
 
 
+def all_of_task(by_task: dict, task: str) -> list[str]:
+    """The names of the runs of a task over every revision (`build` keeps the runs of the latest revision in `runs`)."""
+    return [name for (found, _), names in by_task.items() if found == task for name in names]
+
+
 def build(queue, data: dict, now: float | None = None) -> dict:
     """The document: `data` (what `status_data` returned) with the added keys. `now` is for tests; it is the time of the document."""
     clock = time.time() if now is None else now
@@ -571,7 +576,8 @@ def build(queue, data: dict, now: float | None = None) -> dict:
         secs = state_seconds(view, clock)
         stages = task_stages(queue, view, runs, entries, mine, secs)
         item.update(events=events_json(view, clock), stages=stages, runs=runs, limit=limit_of(runs, entries),
-                    stop=stop_sentences(queue, view, runs), ask_ids=[ask['id'] for ask in mine], blocks=blocks[view.id])
+                    stop=stop_sentences(queue, view, runs), ask_ids=[ask['id'] for ask in mine], blocks=blocks[view.id],
+                    **owner_facts(queue, view, [run_json(name, entries[name]) for name in all_of_task(by_task, view.id)], entries, secs))
         by_state[view.state] = by_state.get(view.state, 0) + 1
         parts['working'] += [stages[stage]['seconds'] for stage in ('read', 'seal', 'run', 'merge')]
         answered = [run['waited_seconds'] for run in runs]
@@ -597,3 +603,88 @@ def build(queue, data: dict, now: float | None = None) -> dict:
     out = dict(data)
     out.update(plain_runs=plain, totals=totals, timeline=timeline, as_of=iso(clock))
     return out
+
+
+# ---------------------------------------------------------------- time, tokens, judged items, retries (December 6, 2026)
+
+def run_block(entry: dict) -> dict | None:
+    """The timing block of a run: the one its report holds, else made from the report (a run of an engine before 0.3.20, or the record's
+    report). None when the run has no report."""
+    data = entry['data']
+    if data is None:
+        return None
+    return data.get('timing') or timing.of_run(data)
+
+
+def stage_of(stage: str, runs: list[dict], entries: dict) -> dict | None:
+    """One stage (`seal`, `run`, `merge`) of a revision from its runs: the sums of `timing.stage_of_runs`, and for the task runs also the
+    nodes of every run (each with its run's name), the wall seconds of work, checks and review, and the waits."""
+    mine = [dict(run, block=run_block(entries[run['run']])) for run in runs if run['stage'] == stage]
+    found = timing.stage_of_runs({'seal': 'sealing'}.get(stage, stage), mine)
+    if found is None or stage != 'run':
+        return found
+    groups, waits = {}, []
+    for run in mine:
+        block = run['block'] or {}
+        for word in timing.GROUPS:
+            known = (block.get('groups') or {}).get(word)
+            groups[word] = None if known is None and groups.get(word) is None else round((groups.get(word) or 0) + (known or 0), 1)
+        if block.get('waited'):
+            waits.append(block['waited'])
+    found.update(nodes=[dict(node, run=run['run']) for run in mine for node in (run['block'] or {}).get('stages', [])], groups=groups,
+                 waited={key: round(sum(item[key] for item in waits), 1) for key in ('locks', 'places', 'added', 'total')} if waits else None)
+    return found
+
+
+def timing_of_task(queue, view, runs: list[dict], entries: dict, secs: dict, revision: int) -> dict:
+    """The comparison of one revision of a task (see `timing.for_revision`). Reading and merging are the time the task stayed in
+    `reading` and `merging`, known for the latest revision only (the events are those of that revision)."""
+    latest = revision == view.revision
+    readers = timing.reader_facts(queue.runs, view.key) if latest else None
+    reading = None
+    if latest and (secs.get('reading') or readers):
+        reading = timing.stage_entry('reading', secs.get('reading') and tenth(secs['reading']), readers and readers['worker_seconds'],
+                                     readers['tokens'] if readers else timing.add_tokens([]), None, readers['workers'] if readers else 0)
+    seal, work, merge = stage_of('seal', runs, entries), stage_of('run', runs, entries), stage_of('merge', runs, entries)
+    if latest and secs.get('sealing') and seal:
+        seal['seconds'] = tenth(secs['sealing'])
+    if latest and secs.get('merging'):
+        merge = merge or timing.stage_entry('merge', None, None, timing.add_tokens([]), None, 0)
+        merge['seconds'] = tenth(secs['merging'])
+    out = timing.for_revision(revision, reading, seal, work, merge)
+    last = [run for run in runs if run['stage'] == 'run']
+    block = run_block(entries[last[-1]['run']]) if last else None
+    wrong = []
+    for run in runs:
+        found = run_block(entries[run['run']])
+        wrong += (found or {}).get('who_was_wrong') or []
+    out.update(who_was_wrong=wrong, judged=(block or {}).get('judged') or [], retries=(block or {}).get('retries'))
+    return out
+
+
+def owner_facts(queue, view, runs: list[dict], entries: dict, secs: dict) -> dict:
+    """What a task gets for the owner: `timing` (one comparison for each revision that has a run, the latest always), and from its last
+    run `judged` (the `[judged]` items with what the acceptor saw) and `retries` (`{count, passed_on_retry}`)."""
+    def revision_of(run):
+        text = str(entries[run['run']]['labels'].get('revision') or view.revision)
+        return int(text) if text.isdigit() else view.revision
+    revisions = sorted({revision_of(run) for run in runs} | {view.revision})
+    each = [timing_of_task(queue, view, [run for run in runs if revision_of(run) == number], entries, secs, number) for number in revisions]
+    return {'timing': each, 'judged': each[-1]['judged'], 'retries': each[-1]['retries']}
+
+
+def add_owner_facts(queue, data: dict, now: float | None = None) -> dict:
+    """`queue status --json` and the text status: the keys of `owner_facts` added to each task of `data` (the runs are read once)."""
+    clock = time.time() if now is None else now
+    entries = all_runs(queue.runs)
+    entries.update(recorded_runs(queue, entries))
+    by_task: dict = {}
+    for name, entry in entries.items():
+        if entry['labels'].get('task'):
+            by_task.setdefault(entry['labels']['task'], []).append(name)
+    views = {view.id: view for view in queue.ordered()}
+    for item in data['tasks']:
+        view = views[item['id']]
+        runs = [run_json(name, entries[name]) for name in by_task.get(view.id, [])]
+        item.update(owner_facts(queue, view, runs, entries, state_seconds(view, clock)))
+    return data

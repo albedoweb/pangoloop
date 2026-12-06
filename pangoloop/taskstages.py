@@ -40,12 +40,13 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import tempfile
 import types
 
 import pangoloop
-from pangoloop import config, costs, measure, killpoint, lifecycle, paths, project, projectenv, resume, sealed, sparse, status, store, tasks
+from pangoloop import acceptor, config, costs, measure, killpoint, lifecycle, paths, project, projectenv, resume, sealed, sparse, status, store, tasks, timing
 
 HELD_OUT_FILE = 'held-out-seeds.txt'     # the one file of an experiment's sealed set
 READS_FOLDER = '.task-reads'             # under the runs folder: what `task read` kept (a name that starts with a dot is no run)
@@ -57,6 +58,7 @@ EXAMPLE_OF = {'checks': 'checks = ["python3 -m unittest"]', 'hidden_command': 'h
 EXCLUSIVE_FIELD = '- exclusive: {{task.exclusive_names}}'
 NO_COMPILE = 'echo "tests_compile is not set in [tasks]: nothing is compiled; a test that does not compile fails the hidden command"'
 TEMPLATE_OF = {('code', 'run'): 'code.md', ('code', 'seal'): 'code-seal.md', ('experiment', 'run'): 'experiment.md'}
+SIMPLE_TEMPLATE = 'code-simple.md'   # the run template of a code task whose `seal` is `off` (no sealed tests, so no node for them)
 
 
 class StageError(Exception):
@@ -214,6 +216,17 @@ def no_place_for_new_tests(root: str, task: tasks.Task, cfg: config.Config) -> s
             'task (`{id}` is the task\'s id), or add a folder for new tests to `write_scope`')
 
 
+def no_acceptance_tools(task: tasks.Task, cfg: config.Config) -> str | None:
+    """The sentence when a card has `[interface]` requirements and the project names no command the acceptor may run."""
+    numbers = [str(item.number) for item in task.criteria if item.kind == 'interface']
+    if not numbers or cfg.tasks.get('acceptance_tools'):
+        return None
+    return (f'{task.path or "the task"}: requirement{"s" if len(numbers) > 1 else ""} {", ".join(numbers)} {"are" if len(numbers) > 1 else "is"} '
+            '`[interface]`, which an independent acceptor observes, but the project names no command it may run. Set `acceptance_tools = '
+            '["<command prefix>", ...]` under `[tasks]` in pangoloop.toml (the prefixes of the commands that start the product and look at it), or '
+            'write the requirement as a plain criterion')
+
+
 def path_in_excluded(task: tasks.Task, cfg: config.Config) -> str | None:
     """The sentence when a header field of the task (`write_scope`, `new_tests`, `read_also`) names a path inside `[paths] trees_exclude`
     (all the offending paths of a field in one sentence; the fields one after another). None without the setting or without such a path."""
@@ -281,7 +294,7 @@ def prepare(task_path: str, extra_scope: list | None = None) -> Context:
     root = project_root()
     project.apply(root)
     ctx = Context(root, task, config.load(), f'{task.id}-r{task.revision}')
-    fault = no_place_for_new_tests(root, task, ctx.cfg) or path_in_excluded(task, ctx.cfg)
+    fault = no_place_for_new_tests(root, task, ctx.cfg) or path_in_excluded(task, ctx.cfg) or no_acceptance_tools(task, ctx.cfg)
     if fault:
         raise tasks.TaskError([fault])
     return ctx
@@ -481,7 +494,7 @@ def require_template(ctx: 'Context', stage: str) -> None:
     """Refuses at once, before anything else is checked or started, when the template of the stage is not in the project."""
     if stage == 'seal' and ctx.task.type == 'experiment':
         return
-    name = template_for(ctx.task, stage)
+    name = template_for(ctx.task, stage, ctx.cfg.tasks)
     path = template_path(ctx.root, name)
     if not os.path.isfile(path):
         raise tasks.TaskError([missing_template_fault(name, path)])
@@ -682,14 +695,18 @@ def worker_sealed_faults(text: str, key: str, path: str) -> list[str]:
     return faults
 
 
-def make_plan(ctx: Context, name: str, work_seeds: list | None = None, base: str | None = None) -> str:
-    """The plan text of the template `name` for the task, after the static check. TaskError with every fault."""
+def make_plan(ctx: Context, name: str, work_seeds: list | None = None, base: str | None = None, template_text: str | None = None) -> str:
+    """The plan text of the template `name` for the task, after the static check. TaskError with every fault. `template_text`: the engine's own
+    template (the re-seal plan); `name` then only names it in a fault."""
     path = template_path(ctx.root, name)
-    try:
-        with open(path) as handle:
-            template = handle.read()
-    except OSError:
-        raise tasks.TaskError([missing_template_fault(name, path)]) from None
+    if template_text is not None:
+        template = template_text
+    else:
+        try:
+            with open(path) as handle:
+                template = handle.read()
+        except OSError:
+            raise tasks.TaskError([missing_template_fault(name, path)]) from None
     off = seal_mode(ctx.task, ctx.cfg.tasks) == 'off' and name == TEMPLATE_OF.get((ctx.task.type, 'run'))
     faults = missing_settings(template, path, ctx.cfg)
     if off:   # no sealed tests: the places of the hidden node need no setting, the node is cut below
@@ -725,6 +742,8 @@ def section_faults(root: str, task: tasks.Task, cfg: config.Config, merging: boo
     names = []
     for stage in ('seal', 'run'):
         name = TEMPLATE_OF.get((task.type, stage))
+        if name and stage == 'run':
+            name = template_for(task, stage, cfg.tasks)
         if name and name not in names:
             names.append(name)
     if merging:
@@ -743,7 +762,11 @@ def section_faults(root: str, task: tasks.Task, cfg: config.Config, merging: boo
     return found
 
 
-def template_for(task: tasks.Task, stage: str) -> str:
+def template_for(task: tasks.Task, stage: str, settings: dict | None = None) -> str:
+    """The template of a stage of the task: for a code task's run it is `code-simple.md` when its seal is `off` (the card's `seal:`, else
+    `[tasks] seal` in `settings`), `code.md` when it is `full`."""
+    if stage == 'run' and task.type == 'code' and seal_mode(task, settings or {}) == 'off':
+        return SIMPLE_TEMPLATE
     return TEMPLATE_OF[(task.type, stage)]
 
 
@@ -889,7 +912,7 @@ def check(task_path: str) -> Outcome:
         os.environ.setdefault('PANGOLOOP_PROJECT', found)
         project.apply(found)
         cfg = config.load()
-        fault = no_place_for_new_tests(found, task, cfg) or path_in_excluded(task, cfg)
+        fault = no_place_for_new_tests(found, task, cfg) or path_in_excluded(task, cfg) or no_acceptance_tools(task, cfg)
         if fault:
             raise tasks.TaskError([fault])
         lost = section_faults(found, task, cfg, cfg.queue.get('merge') == 'auto')
@@ -909,9 +932,38 @@ def plan(task_path: str, stage: str = 'run', base: str | None = None, attempt: i
         return Outcome(0, [f'the task {ctx.task.id} is an experiment: `task seal` runs no plan, it draws {ctx.task.seeds_work} work '
                            f'seeds and {ctx.task.seeds_held_out} held-out seeds and seals the held-out ones'])
     notes = manifest_notes(ctx.key) if key_exists(ctx.key) else {}
-    text = make_plan(ctx, template_for(ctx.task, stage), notes.get('work_seeds') if stage == 'run' else None,
+    text = make_plan(ctx, template_for(ctx.task, stage, ctx.cfg.tasks), notes.get('work_seeds') if stage == 'run' else None,
                      commit_of(ctx.root, base) if stage == 'run' else None)
-    return Outcome(0, [text], {'plan': text, 'template': template_for(ctx.task, stage), 'run': run_names(ctx.task, attempt, stage)[0]})
+    listed = node_routes(text, ctx.cfg)
+    lines = [text, '', 'Nodes and the route each one resolves to:'] + [
+        f"  {item['id']:<14} {item['kind']:<11} {item['role'] or '-':<12} {item['category']:<9} {item['route']}" for item in listed]
+    return Outcome(0, lines, {'plan': text, 'template': template_for(ctx.task, stage, ctx.cfg.tasks), 'run': run_names(ctx.task, attempt, stage)[0],
+                              'nodes': listed})
+
+
+def node_routes(text: str, cfg: config.Config) -> list[dict]:
+    """One entry for each node of a plan: id, kind, role, category and the route it resolves to (`model@provider` from `[routes]`; a
+    script or an acceptance node, which the engine runs itself, says `engine`; a node nobody works on says `person`)."""
+    from pangoloop import roles
+    from pangoloop.plan import kind_of, parse_nodes, route_name
+    try:
+        nodes = parse_nodes(text, strict=False, roles=roles.load(paths.roles_folder()))
+    except (SystemExit, Exception):   # a role file that cannot be read: the nodes are listed with what the plan itself says
+        nodes = parse_nodes(text, strict=False)
+    table, default = cfg.routes_table()
+    found = []
+    for node in nodes:
+        kind = kind_of(node)
+        category = node.get('route_category') or node.get('category') or 'default'
+        if kind in ('script', 'acceptance'):
+            route = 'engine'
+        elif kind == 'human':
+            route = 'person'
+        else:
+            model, provider = table.get(route_name(category, table), default)
+            route = f'{model}@{provider}' if provider else model
+        found.append({'id': node['id'], 'kind': kind, 'role': node.get('role') or '', 'category': category, 'route': route})
+    return found
 
 
 def read(task_path: str) -> Outcome:
@@ -1352,6 +1404,10 @@ def node_class(node: str, result: dict, kinds: dict) -> str:
         return 'timeout'
     if kinds.get(node) == 'review':
         return 'review verdict'
+    if kinds.get(node) == 'acceptor':
+        for word in ('acceptor answer', 'cannot check', 'acceptance not met', 'kept scenarios fail'):
+            if reason.startswith(word):
+                return word
     command = None
     for entry in result.get('acceptance') or []:
         if entry.get('node') != node:
@@ -1378,7 +1434,8 @@ def quiet_reasons(folder: str) -> list[str]:
     nodes = result.get('nodes') or {}
     shown = [(node, word) for node, word in nodes.items() if word not in ('accepted', 'waiting')]
     for node, word in shown:
-        lines.append(f'node {node}: {word} ({node_class(node, result, kinds)})')
+        lines.append(f'node {node}: {word} ({node_class(node, result, kinds)})' + (
+            ': ' + str((result.get('node_reasons') or {}).get(node) or '')[:400] if kinds.get(node) == 'acceptor' else ''))
     lines.append('the output of the nodes is in the run folder ' + os.path.basename(folder.rstrip('/')))
     return lines
 
@@ -1475,6 +1532,212 @@ def finish_seal(ctx: Context, name: str, replace: bool = False) -> Outcome:
 
 # ---------------------------------------------------------------- run, finish
 
+# ---------------------------------------------------------------- the re-seal run (`queue rule --amend-test`)
+
+RULING_PLACE = 'THE-RULING-GOES-HERE'
+RESEAL_TEMPLATE = '''# Plan: amend the hidden tests of {{task.title}} as a ruling says
+
+Task `{{task.id}}`, revision {{task.revision}}, type {{task.type}}. Repository: `{{REPO}}`, branch `{{BRANCH}}`.
+
+This plan changes hidden tests that exist already: the coordinator ruled that a test is wrong. The tests are in the repository folder named below, as they were sealed. The task statement is at the end; read it first.
+
+All nodes work in the same folder, the repository folder.
+
+## Nodes
+
+### amend-tests
+- label: Amend the hidden tests as the ruling says
+- kind: build
+- role: hidden-test-writer
+- depends_on: none
+- write_scope: {{task.hidden_dir}}
+- TASK: The coordinator ruled that a hidden test of this task is wrong. Change the tests in the folder named by the write_scope line only, so that they do what the ruling says, and change nothing the ruling does not call for.
+  The folder is:
+  {{task.hidden_dir}}
+  They run later with this command:
+  `{{task.hidden_command}}`
+  The ruling, which holds where the tests or the task statement differ from it:
+THE-RULING-GOES-HERE
+  Read the tests first and find the ones the ruling means. Keep every other test as it is. A test you change must still fail on the code as it is now, at an assertion about the missing work, and must stay a test of its criterion in the task statement. If the ruling asks for a test to pass on the base, or to check nothing, say so in your answer and do not do it.
+  Keep BASE-FAILURES.md beside the tests true when there is one: one line for each test, each a text that the failure output of that test on the code as it is now must contain. Change a line only where its test changed.{{task.compile_note_writer}}
+  Test behaviour, never wording, layout or the spelling of identifiers.
+  Also read:
+  {{task.read_also}}
+- DELIVERABLE: the amended tests, in {{task.hidden_dir}}.
+- SCOPE: only {{task.hidden_dir}}; read the rest of the repository, change none of it.
+- VERIFY: {{task.tests_compile_verify}}
+- STOP WHEN: the tests the ruling names do what it says, {{task.tests_compile_stop}}, and at least one test fails now.
+
+### fail-on-base
+- label: The tests compile and fail before the work exists
+- kind: acceptance
+- exclusive: {{task.exclusive_names}}
+- depends_on: amend-tests
+- write_scope: nothing
+- TASK: the script runs the commands in VERIFY.
+- DELIVERABLE: the tests compile, and the hidden command fails.
+- SCOPE: the whole repository.
+- VERIFY: {{task.tests_compile_on_base}} `pangoloop task base-reason {{task.hidden_dir}} --mode {{task.base_failure_reason}} -- '{{task.hidden_command}}'`
+- STOP WHEN: the tests compile (when the project says how) and the hidden command exits with an error, because at least one test fails, and the output holds the texts that BASE-FAILURES.md states.
+
+### read-amended
+- label: Read the amendment against the ruling
+- kind: review
+- role: reviewer
+- fix_category: review
+- depends_on: fail-on-base
+- write_scope: nothing
+- TASK: You see the ruling of the coordinator, the task statement at the end of this plan, and the change: the tests as they were sealed and as they are now. Give PASS only when all of these hold: the amended tests do what the ruling says; no test was changed that the ruling does not call for; every amended test still checks a criterion of the task statement, and nothing in it asserts what no criterion asks for; no test was weakened to pass without the work (an assertion removed, a condition made always true). Otherwise give FAIL and say which test and why.
+  The ruling:
+THE-RULING-GOES-HERE
+  The engine ran the checks named in the earlier nodes before it called you, and every one exited 0, or you would not have been called; you do not need their output and must not ask for it.
+  You cannot run commands here and must not ask for a way to: judge by reading the change and the task statement.
+  Anything else worth saying goes on a line that starts `NOTE:` and does not change the verdict.
+- DELIVERABLE: the findings and the verdict.
+- SCOPE: read only.
+- VERIFY: none
+- STOP WHEN: you have given the verdict.
+
+## Task statement
+
+{{task.goal}}
+
+Criteria:
+
+{{task.criteria}}
+
+Constraints:
+
+{{task.constraints}}
+'''
+
+
+def ruling_block(text: str) -> str:
+    """The ruling as indented lines of a node's TASK field (a node field has no blank line and no line that looks like a heading)."""
+    lines = textwrap.wrap(' '.join(text.split()), width=110) or ['(no text)']
+    return '\n'.join('    ' + line for line in lines)
+
+
+def commit_with_files(root: str, base: str, files: dict) -> str:
+    """A commit on `base` that has the files {path: (bytes, executable)} added (made with a temporary index: the project's own index, working
+    tree and branches are not touched). The commit is held by no ref."""
+    with tempfile.TemporaryDirectory(prefix='pangoloop-reseal-') as scratch:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(scratch, 'index'))
+
+        def run(*args, data=None):
+            done = subprocess.run(['git', *args], cwd=root, env=env, capture_output=True, input=data)
+            if done.returncode:
+                raise StageError(f'git {args[-1] if args[0] == "-c" else args[0]} failed while the re-seal commit was made: '
+                                 f'{done.stderr.decode(errors="replace").strip()[-300:]}')
+            return done.stdout.decode().strip()
+
+        run('read-tree', base)
+        for name, (content, executable) in sorted(files.items()):
+            blob = run('hash-object', '-w', '--stdin', data=content)
+            run('update-index', '--add', '--cacheinfo', f'{"100755" if executable else "100644"},{blob},{name}')
+        tree = run('write-tree')
+        return run('-c', 'user.name=pangoloop', '-c', 'user.email=pangoloop@localhost', 'commit-tree', tree, '-p', base, '-m',
+                   'the sealed tests, for a re-seal')
+
+
+def read_sealed_files(ctx: Context, hidden: str) -> dict:
+    """{path: (bytes, executable)} of the files of the task's sealed set, read through the engine; a key with a file outside the hidden folder is refused."""
+    found: dict = {}
+    with sealed.locked(store_folder(), ctx.key) as folder:
+        for name in sealed._key_names(folder):
+            if not name.startswith(hidden.rstrip('/') + '/'):
+                raise StageError(f'the sealed set {ctx.key} holds a file outside {hidden}/, which a re-seal cannot place; nothing was changed')
+            path = os.path.join(folder, name)
+            with open(path, 'rb') as handle:
+                found[name] = (handle.read(), bool(os.stat(path).st_mode & 0o111))
+    return found
+
+
+def reseal(task_path: str, ruling: str, number: int, env: dict | None = None, capture: list | None = None, extra_scope: list | None = None) -> Outcome:
+    """The re-seal step of `queue rule --amend-test`: a writer of the hidden-test role amends the sealed tests as the ruling says, in a workspace the
+    engine fills from the key (nobody else reads them), and a reader gives PASS or FAIL on the change. The run is `reseal-<key>-<number>`; it is waited for.
+    On PASS the sealed set is replaced (the run folder moves into the key); on FAIL it is kept as it was and the run folder goes to the store's
+    `failed-seals/`. The ruling's text is the only thing of the amendment that the caller sees."""
+    ctx = prepare(task_path, extra_scope)
+    if ctx.task.type != 'code':
+        raise StageError('--amend-test is for a code task: an experiment has no hidden tests to amend')
+    if seal_mode(ctx.task, ctx.cfg.tasks) == 'off' or not key_exists(ctx.key):
+        raise StageError(f'the task has no sealed set {ctx.key}; there is nothing to amend')
+    need_hidden_settings(ctx)
+    hidden = ctx.cfg.tasks['hidden_tests']
+    if sealed.unsealed_by_ruling(store_folder(), ctx.key):
+        raise StageError(f'the sealed set {ctx.key} was emptied by a ruling (the last test was dropped); there is nothing to amend')
+    recorded = manifest_notes(ctx.key).get('base')
+    base = commit_of(ctx.root, recorded if recorded and git(ctx.root, 'cat-file', '-e', f'{recorded}^{{commit}}').returncode == 0 else None)
+    before = read_sealed_files(ctx, hidden)
+    if not before:
+        raise StageError(f'the sealed set {ctx.key} holds no file; there is nothing to amend')
+    name, branch = f'reseal-{ctx.key}-{number}', f'reseal/{ctx.key}-{number}'
+    refuse_taken_name(ctx, name, branch, 'seal')
+    text = make_plan(ctx, 'the re-seal plan', template_text=RESEAL_TEMPLATE).replace(RULING_PLACE, ruling_block(ruling))
+    start = commit_with_files(ctx.root, base, before)
+    labels = {'task': ctx.task.id, 'revision': ctx.task.revision, 'type': ctx.task.type, 'stage': 'seal', 'reseal': 'yes', 'attempt': number}
+    code = launch(ctx, text, name, branch, start, labels, [], False, env, capture)
+    if code == 2:
+        raise StageError(['the re-seal run did not start: ' + ' | '.join((capture or [])[-3:])])
+    return finish_reseal(ctx, name, hidden, before)
+
+
+def finish_reseal(ctx: Context, name: str, hidden: str, before: dict) -> Outcome:
+    """The end of a re-seal run: replace the sealed set when the run is verified (the reader said PASS) and the tests changed, else keep the old set.
+    Every trace of the run is taken out of the project either way; the run folder goes into the key (PASS) or into `failed-seals/` (FAIL)."""
+    folder = os.path.join(ctx.runs, name)
+    state = resume.read_state(folder)
+    if state is None:
+        raise StageError(f'{folder} is not a run of this project')
+    result = resume.read_json(os.path.join(folder, 'result.json')) or {}
+    reasons: list[str] = []
+    after: dict = {}
+    if result.get('verdict') != 'verified':
+        reasons = quiet_reasons(folder)
+    elif not state.get('result_commit'):
+        reasons = ['the run is verified but made no commit: the writer changed nothing']
+    else:
+        listed = git(ctx.root, 'ls-tree', '-r', '-z', '--full-tree', state['result_commit'], '--', hidden + '/')
+        for entry in [item for item in listed.stdout.decode().split('\0') if item]:
+            meta, _, path = entry.partition('\t')
+            shown = git(ctx.root, 'show', f'{state["result_commit"]}:{path}')
+            if shown.returncode == 0:
+                after[path] = (shown.stdout, meta.split()[0] == '100755')
+        if not after:
+            reasons = [f'the amended set holds no file under {hidden}/']
+        elif after == before:
+            reasons = ['the run is verified but the tests are as they were: the writer changed nothing']
+    changed = sorted(path for path in after if path not in before or after[path] != before[path]) + sorted(path for path in before if path not in after)
+    replacing = not reasons
+    staged = tempfile.mkdtemp(prefix='pangoloop-reseal-files-')
+    lines: list[str] = []
+    try:
+        if replacing:
+            stage_files({path: content for path, (content, _mode) in after.items()}, staged)
+            for path, (_content, executable) in after.items():
+                if executable:
+                    os.chmod(os.path.join(staged, path), 0o755)
+        lines += remove_traces(ctx.root, name, folder, scrub=sorted(set(before) | set(after)))
+        if replacing:
+            try:
+                said = sealed.put(ctx.key, staged, move_run=name, replace=True, notes=dict(manifest_notes(ctx.key), amended_by_run=name))
+            except sealed.Refused as refusal:
+                raise StageError([f'pangoloop sealed: {refusal}', f'the run folder is {folder}'], 1) from None
+            return Outcome(0, [said] + lines, {'run': name, 'verdict': 'PASS', 'files': sorted(after), 'changed': changed})
+        lines = ['the reader did not pass the amendment, and the sealed set is as it was:'] + ['  ' + line for line in reasons] + lines
+        try:
+            kept_at = sealed.keep_failed_seal(folder, ctx.task.id, ctx.task.revision)
+            lines.append(f'the run folder {name} moved into the store as {kept_at}, where workers cannot read it')
+        except (OSError, sealed.Refused) as error:
+            shutil.rmtree(folder, ignore_errors=True)
+            lines.append(f'the run folder {name} could not be kept ({error}) and was deleted (its transcripts hold the tests\' text)')
+        return Outcome(1, lines, {'run': name, 'verdict': 'FAIL', 'reasons': reasons})
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+
+
+
 def unpriced_budget(ctx: Context) -> list[str]:
     """One line when the task has a `budget_usd` and no model of the routes its run will use has a price: the cost stays unknown, and
     a limit on cost cannot stop anything."""
@@ -1515,7 +1778,7 @@ def run_task(task_path: str, base: str | None = None, attempt: int = 1, detach: 
         lines.append(f'note: the sealed set was made on the base {notes["base"][:10]}, and this run starts from {base_commit[:10]}')
     if task.type == 'experiment' and not notes.get('work_seeds'):
         raise StageError(f'the sealed set {ctx.key} records no work seeds; seal the task again with `task seal --replace`')
-    text = make_plan(ctx, template_for(task, 'run'), notes.get('work_seeds'), base_commit)
+    text = make_plan(ctx, template_for(task, 'run', ctx.cfg.tasks), notes.get('work_seeds'), base_commit)
     name, branch = run_names(task, attempt, 'run')
     refuse_taken_name(ctx, name, branch, 'run')
     labels = {'task': task.id, 'revision': task.revision, 'type': task.type, 'stage': 'run', 'attempt': attempt}
@@ -1610,7 +1873,7 @@ def used_seconds(folder: str) -> float | None:
     segments = [item for item in ((resume.read_state(folder) or {}).get('segments') or []) if isinstance(item, dict)]
     if not segments or not all(isinstance(item.get('seconds'), (int, float)) for item in segments):
         return None
-    return max(0.0, sum(float(item['seconds']) for item in segments) - sum(float(item.get('waited_seconds') or 0) + float(item.get('measured_seconds') or 0) for item in segments))
+    return max(0.0, sum(float(item['seconds']) for item in segments) - sum(float(item.get('waited_seconds') or 0) + float(item.get('measured_seconds') or 0) for item in segments) - timing.excluded_waits(segments))
 
 
 def limit_refusal(folder: str, name: str, run_seconds: str | None, max_cost_usd: str | None, spent: float | None = None) -> str | None:
@@ -1731,6 +1994,10 @@ def finish_run(ctx: Context, name: str, task_path: str | None = None, gate_seen:
     if records:
         facts['measured'] = records
         lines += measure.record_lines(records)
+    saying = acceptor.record_of(folder)
+    if saying:
+        facts['acceptance'] = saying
+        lines += acceptor.record_lines(saying)
     branch, commit = state.get('result_branch'), state.get('result_commit')
     if verified and commit:
         listed = git(ctx.root, 'log', '--format=%h %s', f'{state["base"]}..{branch}').stdout.decode().strip().splitlines()
@@ -1855,6 +2122,8 @@ index or HEAD.
   diff-guard <task file> --base <commit>     faults the change of this tree against the base that touches the card's `measure_paths`,
                                              or deletes, weakens or skips an existing test (`[tasks] test_paths`) the card does not
                                              list in `tests_may_change`; exit 0 with none, else 1
+  observe <id> -- <command...>               for the acceptor of a run: runs the command (only one that starts with a prefix of [tasks]
+                                             acceptance_tools, within acceptor_minutes) and records it in the observations log under <id>
   base-reason <hidden folder> [--mode ask|required] -- <hidden command>
                                              the acceptance command of code-seal.md: the hidden command must fail here, and the texts
                                              that <hidden folder>/BASE-FAILURES.md states must be in its output
@@ -1936,6 +2205,8 @@ def main(argv: list[str]) -> int:
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(HELP, file=sys.stdout if argv else sys.stderr)
         return 0 if argv else 2
+    if argv[0] == 'observe':   # the acceptor's only way to look at the product (pangoloop/acceptor.py); it needs no task file
+        return acceptor.main(argv)
     if argv[0] in ('measure', 'diff-guard'):   # commands of a plan's acceptance nodes (pangoloop/measure.py); they need no project
         return measure.main(argv)
     if argv[0] == 'base-reason':   # the acceptance command of code-seal.md; it needs no project, only the tree it runs in

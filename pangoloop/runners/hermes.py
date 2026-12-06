@@ -50,18 +50,25 @@ def result_summary(event: dict) -> str:
 class HermesRunner(Runner):
     name = 'hermes'
     profile: str = ''   # '' = no `-p`: Hermes's own default profile
+    profiles: dict = dataclasses.field(default_factory=dict)   # `[runner.hermes] profiles`: category -> the profile of a worker of that category
     refusal_wait_seconds = 20
     refusal_max_waits = 45   # give up on a worker after 15 minutes of refusals
 
     def configured(self, settings):
-        unknown = sorted(set(settings or {}) - {'profile', 'toolsets'})   # `toolsets` is read and checked by pangoloop/config.py
+        unknown = sorted(set(settings or {}) - {'profile', 'profiles', 'toolsets'})   # `toolsets` and `profiles` are read and checked by pangoloop/config.py
         if unknown:
-            raise SystemExit(f'[runner.hermes]: unknown keys {unknown}; the keys are profile and toolsets')
-        return dataclasses.replace(self, profile=str((settings or {}).get('profile') or self.profile))
+            raise SystemExit(f'[runner.hermes]: unknown keys {unknown}; the keys are profile, profiles and toolsets')
+        return dataclasses.replace(self, profile=str((settings or {}).get('profile') or self.profile),
+                                   profiles={str(key): str(value) for key, value in ((settings or {}).get('profiles') or {}).items()})
+
+    def profile_for(self, category: str | None) -> str:
+        """The profile a worker of `category` runs under: the one `[runner.hermes] profiles` names for it, else `profile` ('' = Hermes's own default)."""
+        return self.profiles.get(category or '') or self.profile
 
     def command(self, session: str, model: str, provider: str, prompt_file: str, toolsets: str,
-                max_turns: str | int, extra_dirs=(), resume: bool = False) -> list[str]:
-        return ['hermes', *(['-p', self.profile] if self.profile else []), 'chat', '--query-file', prompt_file, '--oneshot',
+                max_turns: str | int, extra_dirs=(), resume: bool = False, category: str | None = None) -> list[str]:
+        profile = self.profile_for(category)
+        return ['hermes', *(['-p', profile] if profile else []), 'chat', '--query-file', prompt_file, '--oneshot',
                 '--format', 'stream-json', '-m', model, '--provider', provider, '-t', toolsets,
                 '--max-turns', str(max_turns), '-c', session, '--create-if-missing']
 
@@ -193,7 +200,7 @@ class HermesRunner(Runner):
                                                  'for the engine and for the shell that starts it'),
                     ('runner profile', 'skipped', 'there is no `hermes` command to ask')]
         rows = [('runner command', 'ok', found)]
-        if not self.profile:
+        if not self.profile and not self.profiles:
             return rows + [('runner profile', 'ok', "no profile is named in [runner.hermes]: Hermes's own default profile is used")]
         try:
             done = subprocess.run(['hermes', 'profile', 'list'], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
@@ -202,12 +209,18 @@ class HermesRunner(Runner):
         if done.returncode:
             first = next((line.strip() for line in (done.stderr + '\n' + done.stdout).splitlines() if line.strip()), 'no output')
             return rows + [('runner profile', 'skipped', f'`hermes profile list` failed (exit {done.returncode}): {first}')]
+        known = set()
         for line in done.stdout.splitlines():
-            column = re.split(r'\t|\s{2,}', line.strip(), maxsplit=1)[0]
-            if self.profile in re.findall(r'[A-Za-z0-9_.-]+', column):
-                return rows + [('runner profile', 'ok', f'the profile {self.profile!r} exists')]
-        return rows + [('runner profile', 'FAIL', f'the profile {self.profile!r} named in [runner.hermes] is not in `hermes profile list`; '
-                                                  'make it with `hermes profile create`, or name another one')]
+            known.update(re.findall(r'[A-Za-z0-9_.-]+', re.split(r'\t|\s{2,}', line.strip(), maxsplit=1)[0]))
+        wanted = ([('runner profile', self.profile)] if self.profile else []) + \
+                 [(f'runner profile ({category})', name) for category, name in self.profiles.items()]
+        for label, name in wanted:
+            if name in known:
+                rows.append((label, 'ok', f'the profile {name!r} exists'))
+            else:
+                rows.append((label, 'FAIL', f'the profile {name!r} named in [runner.hermes] is not in `hermes profile list`; '
+                                          'make it with `hermes profile create`, or name another one'))
+        return rows
 
     def retry_after_refusal(self, stderr_text: str, exit_code: int, answer: str = '') -> bool:
         """Hermes answers `active session limit ...` as the session's text when it does not admit one more session."""

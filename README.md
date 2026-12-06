@@ -17,8 +17,8 @@ Pangoloop runs a plan as a graph of coding-agent sessions: a script with no mode
 The engine is one command on a machine, installed once and upgraded on purpose:
 
 ```
-uv tool install git+https://github.com/albedoweb/pangoloop@v0.3.19
-pipx install git+https://github.com/albedoweb/pangoloop@v0.3.19
+uv tool install git+https://github.com/albedoweb/pangoloop@v0.3.20
+pipx install git+https://github.com/albedoweb/pangoloop@v0.3.20
 ```
 
 From a local checkout: `uv tool install <path to a checkout>`. `pangoloop version` should answer, and `pangoloop version --json` says where the running package was loaded from. `pangoloop doctor` checks a project's set-up before work. `docs/SETUP.md` says why a project should not be run through `PYTHONPATH` from a tree someone is changing.
@@ -28,7 +28,7 @@ From a local checkout: `uv tool install <path to a checkout>`. `pangoloop versio
 A stand-in for the model plays the workers, so this run costs nothing and writes no real code. It shows that the wiring works on your machine. The files of the toy project come from a clone of this repository (`$CLONE`):
 
 ```
-git clone --branch v0.3.19 https://github.com/albedoweb/pangoloop && CLONE=$PWD/pangoloop
+git clone --branch v0.3.20 https://github.com/albedoweb/pangoloop && CLONE=$PWD/pangoloop
 mkdir demo && cd demo && git init -b main
 cp $CLONE/examples/toy/files/*.py . && echo '__pycache__/' > .gitignore
 git add -A && git commit -m "toy calculator"
@@ -74,7 +74,7 @@ A run costs model sessions: about one per model node, plus the repair and review
 
 ## Status and limits
 
-Version 0.3.19 (the tag `v0.3.19` named above is made with the release). The suite has 1766 tests that use stand-ins in place of a model.
+Version 0.3.20 (the tag `v0.3.20` named above is made with the release). The suite has 1886 tests that use stand-ins in place of a model.
 
 - It is for someone who already works with coding agents and has a piece of work that can be written down as a statement with checkable commands. It is not an agent, it does not decide what to build, it is not a hosted service, and it has no accounts.
 - It is not a sandbox. A node runs shell commands as you. With Claude Code a deny list (`git push`, `sudo`, `rm -rf`, `ssh` and some others) reduces the risk and does not remove it: other spellings of the same command get through, and a worker can read any file you can read, the sealed store of hidden tests included, and reach the network. The setting `[isolation]` adds a boundary that the operating system enforces on macOS (the Claude Code runner under `sandbox-exec`, the sealed check under it too, a canary that proves it); `docs/SETUP.md` ("Isolation") says what it covers and what stays open. Do not point it at a repository that holds secrets. `docs/SETUP.md` has a section on the deny list and one on the sealed store.

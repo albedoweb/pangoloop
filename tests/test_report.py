@@ -31,11 +31,12 @@ TOP = {'report_version': int, 'run': str, 'state': str, 'verdict': (str, type(No
        'nodes': list, 'requests': list, 'rulings': int, 'missing': list, 'frozen': dict,
        'waited_seconds': (NUM, type(None)), 'working_seconds': (NUM, type(None)), 'unattributed_usd': (NUM, type(None)), 'labels': dict, 'landed_at': (str, type(None)), 'landed_on': (str, type(None)),
        'slot': (int, type(None)), 'limits': (dict, type(None)), 'project_wait_seconds': (NUM, type(None)),
-       'verified_by': (str, type(None))}
+       'verified_by': (str, type(None)), 'timing': dict}
 NODE = {'id': str, 'kind': (str, type(None)), 'role': (str, type(None)), 'state': str, 'reason': (str, type(None)),
         'seconds': (NUM, type(None)), 'repair_rounds': int, 'review_verdicts': list, 'acceptance_rounds': list,
         'integration': (dict, type(None)), 'scope_checks': list, 'sessions': int, 'cost': dict, 'tokens': dict, 'workers': list, 'commands': (list, str), 'exclusive': list, 'fix_rounds_limit': (int, type(None)),
-        'reviews': (list, str), 'exclusive_wait_seconds': (NUM, type(None))}
+        'reviews': (list, str), 'exclusive_wait_seconds': (NUM, type(None)), 'skipped': (str, type(None)),
+        'place_wait_seconds': (NUM, type(None)), 'waited_seconds': (NUM, type(None))}
 WORKER = {'worker': str, 'kind': str, 'model': (str, type(None)), 'provider': (str, type(None)), 'seconds': (NUM, type(None)),
           'exit': (int, type(None)), 'ok': bool, 'limit_waits': (int, type(None)), 'project_wait_seconds': (NUM, type(None)), 'tokens': dict,
           'cost_usd': (NUM, type(None)), 'cost_source': (str, type(None)), 'model_calls': (int, type(None))}

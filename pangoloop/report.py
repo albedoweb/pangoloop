@@ -21,10 +21,11 @@ import os
 import re
 import sys
 
-from pangoloop import costs, measure, paths, requests, resume, rulings, status
+from pangoloop import acceptor, costs, measure, paths, requests, resume, rulings, status, timing
 from pangoloop.plan import exclusive_names, kind_of, parse_nodes
 
 REPORT_VERSION = 1
+UNSEALED_WORDS = 'unsealed by ruling'   # the line `sealed run` prints for a key whose last test a ruling dropped
 TOKEN_KINDS = costs.TOKEN_KINDS
 KIND_WORD = {'node': 'first', 'repair': 'repair', 'acceptance-repair': 'repair', 'rebase-repair': 'rebase', 'review': 'review'}
 STATE_WORD = {'pending': 'waiting'}
@@ -185,8 +186,14 @@ def acceptance_rounds(entries: list[dict]) -> list[dict]:
         failed = [str(item.get('command')) for item in entry.get('commands') or [] if item.get('exit') != 0]
         late = [str(item.get('command')) for item in entry.get('commands') or [] if item.get('retries') and item.get('exit') == 0]
         rounds.append({'round': entry.get('round'), 'passed': not failed and bool(entry.get('commands')), 'failed_commands': failed,
-                       'passed_on_retry': late})
+                       'passed_on_retry': late, 'retries': sum(len(item.get('retries') or []) for item in entry.get('commands') or [])})
     return rounds
+
+
+def node_waited(progress: dict) -> float | None:
+    """What a node waited for a lock and for a place together; None when its record states neither."""
+    parts = [progress[name] for name in ('exclusive_wait_seconds', 'place_wait_seconds') if number(progress.get(name))]
+    return round(sum(parts), 1) if parts else None
 
 
 def fix_rounds_of(plan_node: dict) -> int | None:
@@ -312,8 +319,14 @@ def build(folder: str) -> dict:
                       'exclusive': exclusive_names(plan_node.get('exclusive') or ''), 'fix_rounds_limit': fix_rounds_of(plan_node),
                       'exclusive_wait_seconds': info_n.get('exclusive_wait_seconds')
                       if number(info_n.get('exclusive_wait_seconds')) else None,
+                      'skipped': info_n.get('skipped') or None,
+                      'place_wait_seconds': info_n.get('place_wait_seconds') if number(info_n.get('place_wait_seconds')) else None,
+                      'waited_seconds': node_waited(info_n),
                       'cost': node_cost, 'tokens': tokens, 'sessions': len(sessions), 'workers': workers,
                       'commands': commands})
+        if kind == 'acceptance' and UNSEALED_WORDS in ' '.join(str(c.get('tail')) for item in my_entries for c in item.get('commands') or []
+                                                              if 'sealed run' in str(c.get('command'))):
+            nodes[-1]['outcome'] = UNSEALED_WORDS   # the last test was dropped by a ruling: the check passed with nothing to run
     # The run: every record, including those of no node (a check of the whole run that reported money).
     cost = cost_block(records)
     run_tokens = sum_tokens([worker_tokens(record) for record in records if is_model(record)])
@@ -375,8 +388,15 @@ def build(folder: str) -> dict:
             'frozen': dict(info.get('frozen') or {}),
             'nodes': nodes, 'requests': asks, 'rulings': len(rules), 'missing': gaps.listing(),
             'labels': {str(k): str(v) for k, v in (info.get('labels') or {}).items()} if isinstance(info.get('labels'), dict) else {}}
+    shown = acceptor.record_of(folder) or result.get('acceptor') or saved.get('acceptor')   # the acceptor's record: per-item verdicts (`acceptance` of result.json is the rounds of the script nodes)
+    report['timing'] = timing.of_run(report, info.get('segments'), shown)   # per-stage time and tokens, waits, who was wrong (pangoloop/timing.py)
     if measure.records_of(folder):   # only a run that measured requirements has the field: one record for each
         report['measured'] = measure.records_of(folder)
+    if acceptor.record_of(folder):   # only a run with an acceptor node has the field: the verdicts, the observations, the workers' cost
+        report['acceptance'] = acceptor.record_of(folder)
+    boxes = saved.get('containers') if saved.get('containers') is not None else result.get('containers')
+    if boxes:   # only a run that put commands in a container (`[container]`) has the field: one record for each command
+        report['containers'] = [item for item in boxes if isinstance(item, dict)]
     if info.get('trees_exclude'):   # only a run made with `[paths] trees_exclude` has the field: the paths no tree of it checked out
         report['trees_exclude'] = [str(item) for item in info['trees_exclude']]
     return report
@@ -391,6 +411,24 @@ def costs_column(node: dict) -> str:
     if not node['sessions'] and not usd:
         return '-'
     return ('>=' if node['cost']['partial'] else '') + f'${usd:.4f}'
+
+
+def tokens_column(node: dict) -> str:
+    """A node's tokens in/out for the table: `-` for a node that ran no model session, `?` for a number no worker stated."""
+    if not node['sessions']:
+        return '-'
+    return '/'.join('?' if node['tokens'][kind] is None else str(node['tokens'][kind]) for kind in ('input', 'output'))
+
+
+def timing_lines(data: dict) -> list[str]:
+    """The `time:` line of a run, and one line for each acceptance failure whose culprit the record decides."""
+    block = data.get('timing')
+    if not block:
+        return []
+    lines = [line for line in (timing.run_line(data, block),) if line]
+    for item in block.get('who_was_wrong') or []:
+        lines.append('wrong: ' + (f"requirement {item['item']}" if item['source'] == 'acceptance' else f"review of {item['node']}") + f": {item['who']}")
+    return lines
 
 
 def show(data: dict) -> None:
@@ -417,16 +455,26 @@ def show(data: dict) -> None:
             extra.append(f"{node['repair_rounds']} repairs")
         if node['review_verdicts']:
             extra.append('reviews ' + ', '.join(node['review_verdicts']))
+        if node.get('outcome'):
+            extra.append(f"outcome: {node['outcome']}")
         if node['acceptance_rounds']:
             extra.append('acceptance ' + ', '.join('pass' if r['passed'] else 'fail' for r in node['acceptance_rounds']))
             for late in sorted({command for r in node['acceptance_rounds'] for command in r.get('passed_on_retry') or []}):
                 extra.append(f'passed only on a retry: {late}')
-        usd = node['cost']['usd']
+        if node.get('skipped'):
+            extra.append(f"skipped: {node['skipped']}")
         secs = node['seconds']
         print(f"  {node['id']:<16} {node['state']:<10} {'-' if secs is None else f'{secs:g}s':>7} "
-              f"{costs_column(node):>9}  " + '; '.join(extra))
+              f"{costs_column(node):>9} {tokens_column(node):>14}  " + '; '.join(extra))
+    for line in timing_lines(data):
+        print(line)
     for line in measure.record_lines(data.get('measured') or []):
         print('  ' + line)
+    for line in acceptor.record_lines(data.get('acceptance')):
+        print('  ' + line)
+    for item in data.get('containers') or []:
+        print(f"  container {item.get('node') or '-'} {item.get('kind') or ''} `{str(item.get('command'))[:44]}`: {item.get('wall_seconds')} s, "
+              f"waited {item.get('waited_seconds')} s, peak memory {item.get('peak_memory') or 'unknown'}, exit {item.get('exit')}")
     waited = [r for r in data['requests']]
     if waited:
         print(f"requests: {len(waited)} ({sum(1 for r in waited if r['state'] == 'open')} open), rulings: {data['rulings']}")

@@ -18,7 +18,7 @@ the command with a message and exit status 2, before anything runs.
     quick = "model@provider"
 
     [runner.claude_code]        # binary, allow, deny, default_deny, flags, persist_sessions, strict_mcp
-    [runner.hermes]             # profile, toolsets ("file,terminal,<more>": the tool sets every worker is asked for)
+    [runner.hermes]             # profile, profiles (category = profile), toolsets ("file,terminal,<more>": the tool sets every worker is asked for)
 
     [paths]                     # runs, plans, roles, templates: folders; db: the record of runs (a file, or none); relative to the project
 
@@ -44,6 +44,8 @@ the command with a message and exit status 2, before anything runs.
     [isolation]                 # December 5, 2026 (pangoloop/isolation.py): mode = "off" | "warn" | "required", deny_read, allow_write,
                                 # writes = "open" | "confined", sealed_run
 
+    [container]                 # December 6, 2026 (pangoloop/containers.py): the project's own commands in a container with limits: image (required),
+                                # runtime, memory, cpus, pids, network, volumes (named), workdir, outputs, applies, max_containers
     [hooks]                     # on_event: a shell command called with each queue event as JSON on stdin; timeout_seconds (1..600, default 60)
 
     [env]                       # variables added to every worker and command (December 3, 2026); the values may hold
@@ -55,7 +57,7 @@ import tomllib
 
 import pangoloop
 from pangoloop import costs
-from pangoloop.plan import DEFAULT_MAX_FIX_ROUNDS, DEFAULT_ROUTE, ROUTES, TOOLSETS
+from pangoloop.plan import DEFAULT_MAX_FIX_ROUNDS, DEFAULT_ROUTE, FIX_CATEGORIES, ROUTES, TOOLSETS
 
 FILE_NAME = 'pangoloop.toml'
 
@@ -93,14 +95,18 @@ LIMITS = {
     'request_retries': ('PANGOLOOP_REQUEST_RETRIES', MAX_REQUEST_RETRIES, int),   # times one node may be retried in a run (`requests retry`)
     'max_workers_project': ('PANGOLOOP_MAX_WORKERS_PROJECT', None, int),   # model sessions at once over all runs of a runs folder
 }
-TOP_LEVEL = ('runner', 'routes', 'readers', 'limits', 'prices', 'paths', 'view', 'env', 'tasks', 'queue', 'engine', 'isolation', 'hooks')
+TOP_LEVEL = ('runner', 'routes', 'readers', 'limits', 'prices', 'paths', 'view', 'env', 'tasks', 'queue', 'engine', 'isolation', 'hooks', 'container')
 HOOKS_DEFAULTS = {'on_event': None, 'timeout_seconds': 60}   # `[hooks]`: a command the queue's dispatcher calls for each event it appends
+# `[container]` (December 6, 2026, pangoloop/containers.py): the project's own commands run in a container with limits
+CONTAINER_KEYS = ('runtime', 'image', 'memory', 'cpus', 'pids', 'network', 'volumes', 'workdir', 'outputs', 'applies', 'max_containers')
+CONTAINER_APPLIES = ('checks', 'tests_compile', 'measure', 'observe')   # the project commands that may run in the container
+CONTAINER_NETWORKS = ('bridge', 'none')
 ENGINE_CHECK = True   # False: `load` does not compare `[engine] minimum` with the running engine (`--help`, and `doctor`, which does it as a check of its own)
 # `[queue]`: key -> default (read: None means "on when the project has readers")
 QUEUE_DEFAULTS = {'max_running': 3, 'ask_wait_hours': 12.0, 'default_budget_usd': None, 'default_limit_minutes': None, 'merge': 'off',
                   'main_branch': 'main', 'tick_seconds': 5.0, 'read': None, 'merge_retry_seconds': 60.0, 'max_reading': 3, 'max_sealing': 2,
                   'overlap': 'order', 'stale_retries': 1, 'read_gate': 'off'}
-TASKS_KEYS = ('checks', 'tests_compile', 'tests_compile_on_base', 'base_failure_reason', 'new_tests', 'hidden_tests', 'hidden_command', 'reports', 'merge_recheck', 'check_retries', 'test_paths', 'seal')   # `[tasks]`: what the task templates need of the project
+TASKS_KEYS = ('checks', 'tests_compile', 'tests_compile_on_base', 'base_failure_reason', 'new_tests', 'hidden_tests', 'hidden_command', 'reports', 'merge_recheck', 'check_retries', 'test_paths', 'seal', 'acceptance_tools', 'acceptor_minutes')   # `[tasks]`: what the task templates need of the project
 REPORTS_DEFAULT = 'reports'   # `[tasks] reports`: the folder under which an experiment task's report goes, `<folder>/<task id>/`
 
 
@@ -229,6 +235,7 @@ class Config:
         self.toolsets: str = TOOLSETS            # `[runner.hermes] toolsets`: the tool sets every worker is asked for (the built-in ones where the file says nothing)
         self.engine_minimum: str | None = None   # `[engine] minimum`: the oldest engine the project works with
         self.hooks: dict = dict(HOOKS_DEFAULTS)  # `[hooks]`: on_event (a shell command or None), timeout_seconds
+        self.container: dict = {}                # `[container]`: every key filled, or {} when the table is absent (everything runs on the host)
         self.isolation: dict = {}                # `[isolation]`: every key (pangoloop/isolation.py), the default where the file says nothing
         self.runner_settings: dict[str, dict] = {'hermes': {}, 'claude_code': {}}
         self.sources: dict[str, str] = {}
@@ -273,6 +280,8 @@ class Config:
         for key, value in self.hooks.items():
             if self.sources.get(f'hooks.{key}', 'default') != 'default':
                 row(f'hooks.{key}', value)
+        for key, value in self.container.items():
+            row(f'container.{key}', value)
         for key, value in self.isolation.items():
             if key == 'mode' or self.sources.get(f'isolation.{key}', 'default') != 'default':
                 row(f'isolation.{key}', value)
@@ -515,6 +524,10 @@ def load(environ: dict | None = None, cwd: str | None = None, check_engine: bool
     for key in HOOKS_DEFAULTS:
         config.sources[f'hooks.{key}'] = where if key in (data.get('hooks') or {}) else 'default'
 
+    config.container = parse_container(data.get('container'), path)
+    for key in CONTAINER_KEYS:
+        config.sources[f'container.{key}'] = where if key in (data.get('container') or {}) else 'default'
+
     # the queue of tasks
     config.queue = parse_queue(data.get('queue'), path)
     for key in QUEUE_DEFAULTS:
@@ -534,11 +547,30 @@ def load(environ: dict | None = None, cwd: str | None = None, check_engine: bool
         config.toolsets = parse_toolsets(config.runner_settings['hermes']['toolsets'], path)
         config.runner_settings['hermes']['toolsets'] = config.toolsets
     config.sources.setdefault('runner.hermes.toolsets', 'default')
+    if 'profiles' in config.runner_settings['hermes']:
+        config.runner_settings['hermes']['profiles'] = parse_profiles(config.runner_settings['hermes']['profiles'], path, config.routes)
     command, variable = lookup('PANGOLOOP_CLAUDE_COMMAND', environ)
     if command and config.runner == 'claude-code':
         config.runner_settings['claude_code']['binary'] = command
         config.sources['runner.claude_code.binary'] = f'env {variable}'
     return config
+
+
+def parse_profiles(value, path: str | None, routes: dict) -> dict[str, str]:
+    """`[runner.hermes] profiles`: category -> the Hermes profile a worker of that category runs under. The categories are the engine's (`default`, `deep`,
+    `review`, `ui`) and those `[routes]` names; a profile name is letters, digits, `.`, `-` and `_`."""
+    where = f'{path}: ' if path else ''
+    known = sorted(set(FIX_CATEGORIES) | set(ROUTES) | set(routes))
+    if not isinstance(value, dict):
+        raise SystemExit(f'{where}[runner.hermes] profiles must be a table of category = "profile", such as profiles = {{ review = "checks-host" }}, got {value!r}')
+    found = {}
+    for category, name in value.items():
+        if category not in known:
+            raise SystemExit(f'{where}[runner.hermes] profiles: {category!r} is not a category; the categories are {", ".join(known)}')
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name.strip()):
+            raise SystemExit(f'{where}[runner.hermes] profiles.{category} must be the name of a Hermes profile (letters, digits, `.`, `-`, `_`), got {name!r}')
+        found[category] = name.strip()
+    return found
 
 
 def parse_toolsets(value, path: str | None) -> str:
@@ -652,6 +684,18 @@ def parse_tasks(table, path: str | None) -> dict:
                 raise SystemExit(f'{where}tasks.test_paths entry {item!r} must be written relative to the repository root and must not be '
                                  'the whole repository, such as "core/tests/"')
         found['test_paths'] = [item.strip() for item in value]
+    if 'acceptance_tools' in table:
+        value = table['acceptance_tools']
+        if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() and '\n' not in item for item in value):
+            raise SystemExit(f'{where}tasks.acceptance_tools must be a list of command prefixes, one line each, that the acceptor of a card may run, '
+                             f'such as ["sh tools/run.sh node drive.mjs"], got {value!r}')
+        found['acceptance_tools'] = [item.strip() for item in value]
+    if 'acceptor_minutes' in table:
+        value = table['acceptor_minutes']
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 600:
+            raise SystemExit(f'{where}tasks.acceptor_minutes must be a whole number of minutes from 1 to 600 (the time limit of one command the acceptor '
+                             f'observes; 30 when unset), got {value!r}')
+        found['acceptor_minutes'] = value
     if 'tests_compile_on_base' in table:
         value = table['tests_compile_on_base']
         if value not in ('must-pass', 'may-fail'):
@@ -722,6 +766,86 @@ def parse_hooks(table, path: str | None) -> dict:
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 600:
             raise SystemExit(f'{where}hooks.timeout_seconds must be a whole number of seconds from 1 to 600, got {value!r}')
         found['timeout_seconds'] = value
+    return found
+
+
+def parse_container(table, path: str | None) -> dict:
+    """`[container]` with every key filled, or {} when the table is absent. Needs `image`. A wrong key or value stops the command (exit 2).
+    Volumes are named volumes only (`name:/path[:ro]`), never a host path; `outputs` are paths inside the tree, relative."""
+    where = f'{path}: ' if path else ''
+    if table is None:
+        return {}
+    if not isinstance(table, dict) or sorted(set(table) - set(CONTAINER_KEYS)):
+        raise SystemExit(f'{where}[container] must be a table with the keys {list(CONTAINER_KEYS)}'
+                         + (nested_hints('container', set(CONTAINER_KEYS), table) if isinstance(table, dict) else ''))
+    found = {'runtime': 'docker', 'image': None, 'memory': None, 'cpus': None, 'pids': None, 'network': 'bridge', 'volumes': [],
+             'workdir': '/work', 'outputs': [], 'applies': list(CONTAINER_APPLIES), 'max_containers': 1}
+
+    def text(name: str) -> str:
+        value = table[name]
+        if not isinstance(value, str) or not value.strip():
+            raise SystemExit(f'{where}container.{name} must be non-empty text, got {value!r}')
+        return value.strip()
+
+    def whole(name: str) -> int:
+        value = table[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise SystemExit(f'{where}container.{name} must be a positive whole number, got {value!r}')
+        return value
+
+    def texts(name: str) -> list[str]:
+        value = table[name]
+        if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+            raise SystemExit(f'{where}container.{name} must be a list of non-empty texts, got {value!r}')
+        return [item.strip() for item in value]
+
+    if 'runtime' in table:
+        found['runtime'] = text('runtime')
+    if 'image' not in table:
+        raise SystemExit(f'{where}[container] needs `image`, the image the commands run in, such as image = "my-checks:latest"')
+    found['image'] = text('image')
+    if 'memory' in table:
+        value = table['memory']
+        if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]*([bkmgBKMG])?', value.strip()):
+            raise SystemExit(f'{where}container.memory must be a size such as "6g" or "512m" (a positive whole number and one of b, k, m, g), got {value!r}')
+        found['memory'] = value.strip()
+    if 'cpus' in table:
+        value = table['cpus']
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+            raise SystemExit(f'{where}container.cpus must be a positive number, got {value!r}')
+        found['cpus'] = value
+    if 'pids' in table:
+        found['pids'] = whole('pids')
+    if 'max_containers' in table:
+        found['max_containers'] = whole('max_containers')
+    if 'network' in table:
+        if table['network'] not in CONTAINER_NETWORKS:
+            raise SystemExit(f'{where}container.network must be "bridge" or "none", got {table["network"]!r}')
+        found['network'] = table['network']
+    if 'workdir' in table:
+        value = text('workdir')
+        if not value.startswith('/'):
+            raise SystemExit(f'{where}container.workdir must be an absolute path inside the container, such as "/work", got {value!r}')
+        found['workdir'] = value
+    if 'volumes' in table:
+        for item in texts('volumes'):
+            name, _, rest = item.partition(':')
+            target, _, mode = rest.partition(':')
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name) or not target.startswith('/') or mode not in ('', 'ro', 'rw'):
+                raise SystemExit(f'{where}container.volumes: {item!r} is not a named volume; write "name:/path/in/container" (a volume name, never a host '
+                                 'path, then an absolute path in the container, then optionally :ro)')
+            found['volumes'].append(item)
+    if 'outputs' in table:
+        for item in texts('outputs'):
+            if item.startswith('/') or '..' in item.split('/') or item.strip('/') in ('', '.'):
+                raise SystemExit(f'{where}container.outputs: {item!r} must be a path inside the project tree, relative and without "..", such as "web/test-results/"')
+            found['outputs'].append(item)
+    if 'applies' in table:
+        value = texts('applies')
+        bad = [item for item in value if item not in CONTAINER_APPLIES]
+        if bad or not value:
+            raise SystemExit(f'{where}container.applies must be a non-empty list of {", ".join(CONTAINER_APPLIES)}; not known: {bad or value!r}')
+        found['applies'] = value
     return found
 
 

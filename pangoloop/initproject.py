@@ -143,6 +143,8 @@ def render(preset: str, runner: str | None, routes: list[str], readers: list[str
               '# tests_compile_on_base = "must-pass"   # "may-fail": for a compiled language, where a test that names what the task adds cannot compile on the base',
               '# check_retries = 0                      # 0 to 3: how often a failing check of an acceptance node is run again before it counts as failed',
               '# test_paths = ["tests/"]                # folders or globs that say which files are tests; with it `task diff-guard` refuses a run that deletes, weakens or skips an existing test',
+              '# acceptance_tools = ["sh tools/run.sh node drive.mjs"]   # command prefixes the acceptor of a card with `[interface]` requirements may run (`task observe`); the card is refused without it',
+              '# acceptor_minutes = 30                  # 1 to 600: the time limit of one command the acceptor observes',
               '# new_tests = ["tests/{id}_*.rs"]         # where a task\'s new visible test files go ({id} is the task id); a task header\'s new_tests: replaces it',
               '# hidden_tests = "tests/hidden"             # a folder in the repository where hidden tests are put when they run',
               '# hidden_command = "python3 -m unittest discover -s tests/hidden"   # runs the hidden tests in a copy that has them',

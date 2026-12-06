@@ -182,7 +182,7 @@ class KindsAndRoles(unittest.TestCase):
     def test_a_wrong_kind_word_is_a_plan_error(self):
         with self.assertRaises(SystemExit) as stop:
             self.node(kind='coding')
-        self.assertIn('baseline, build, script, acceptance, review, human', stop.exception.code)
+        self.assertIn('baseline, build, script, acceptance, acceptor, review, human', stop.exception.code)
 
     def test_without_a_roles_set_a_named_role_is_accepted_unchecked(self):
         node = plan.parse_nodes(one_node(kind='build', role='whatever'))[0]

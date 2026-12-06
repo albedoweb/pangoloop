@@ -321,9 +321,10 @@ class PlanFilling(unittest.TestCase):
     def test_a_card_with_a_measured_item_gets_the_node_after_checks_and_the_chain_stays_linear(self):
         scene = ts.Scene(self)
         text, nodes = self.plan_of(scene, self.measured_card())
-        self.assertEqual(list(nodes), ['visible-tests', 'tests-on-base', 'work', 'checks', 'measured', 'hidden', 'review', 'final'])
+        self.assertEqual(list(nodes), ['visible-tests', 'tests-on-base', 'work', 'checks', 'measured', 'acceptance', 'hidden', 'review', 'final'])   # the judged item brings the acceptor's node
         self.assertEqual(nodes['measured']['depends_on'], 'checks')
-        self.assertEqual(nodes['hidden']['depends_on'], 'measured')
+        self.assertEqual(nodes['acceptance']['depends_on'], 'measured')
+        self.assertEqual(nodes['hidden']['depends_on'], 'acceptance')
         self.assertEqual(nodes['review']['depends_on'], 'hidden')
         self.assertEqual(nodes['measured']['kind'], 'acceptance')
         self.assertEqual(nodes['measured']['fix_rounds'], '1')

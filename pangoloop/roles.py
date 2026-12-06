@@ -39,8 +39,8 @@ import os
 import re
 import sys
 
-KINDS = ('baseline', 'build', 'script', 'acceptance', 'review', 'human')
-NO_WORKER_KINDS = ('script', 'acceptance', 'human')
+KINDS = ('baseline', 'build', 'script', 'acceptance', 'acceptor', 'review', 'human')
+NO_WORKER_KINDS = ('script', 'acceptance', 'acceptor', 'human')   # no role file: an `acceptor` node has workers, but the engine writes their prompts
 WORKER_KINDS = ('baseline', 'build', 'review')           # the kinds that have a model worker, and so may have a role
 ROLE_KINDS = ('build', 'review')                         # what a role file may say in `kind:` (a baseline uses a build role)
 HEADER_KEYS = ('kind', 'category', 'description')

@@ -170,6 +170,13 @@ def route_checks(cfg: config.Config | None) -> list[dict]:
     else:
         rows.append({'check': 'routes', 'state': OK, 'detail': ', '.join(f'{category} = {"@".join(route)}'
                                                                            for route, category in distinct_routes(cfg))})
+    if cfg.tasks.get('acceptance_tools'):   # a project that uses the acceptor: it should not be the model that wrote the code
+        found = dict(routes)
+        mine = found.get('acceptor', default)
+        same = [category for category in ('default', 'deep') if (found.get(category, default) == mine)]
+        if same:
+            rows.append({'check': 'acceptor route', 'state': WARN, 'detail': f'the route of `acceptor` ({"@".join(mine)}) is the route of `{same[0]}`, '
+                         'which writes the code; an acceptor that is the coder\'s model is not independent. Name another model under `acceptor` in [routes]'})
     missing = costs.unpriced_route_models(Shown(cfg))
     rows.append({'check': 'prices', 'state': OK, 'detail': ('no price: cost will be not known for ' + ', '.join(missing)) if missing
                  else "every route's model has a price"})
@@ -331,6 +338,14 @@ def template_check(root: str) -> list[dict]:
     return rows
 
 
+def container_checks(cfg: config.Config | None) -> list[dict]:
+    """Rows for `[container]` (pangoloop/containers.py): the runtime answers `version` and the image exists. No row without the table."""
+    if cfg is None or not cfg.container:
+        return []
+    from pangoloop import containers
+    return containers.doctor_rows(cfg)
+
+
 def role_additions_check(root: str) -> list[dict]:
     """A row that names the role additions (`<role>.add.md`) the project has, so that nobody wonders where a prompt's last paragraph comes from."""
     from pangoloop import project, roles
@@ -351,6 +366,7 @@ def run_checks(root: str, live: bool) -> list[dict]:
     rows += route_checks(cfg)
     rows.append(sealed_check(cfg))
     rows += live_checks(cfg, live)
+    rows += container_checks(cfg)
     rows += isolation_checks(cfg, root, live)
     rows += ignore_check(root)
     rows += template_check(root)

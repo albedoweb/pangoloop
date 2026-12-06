@@ -171,6 +171,85 @@ Constraints:
 {{task.other_sections}}
 '''
 
+CODE_SIMPLE = '''# Plan: {{task.title}}
+
+Task `{{task.id}}`, revision {{task.revision}}, type {{task.type}}. Repository: `{{REPO}}`, branch `{{BRANCH}}`.
+
+This plan was made from a task file, for a task with no sealed tests. The task statement is at the end; read it first.
+
+All nodes work in the same folder, the repository folder.
+
+## Nodes
+
+### work
+- label: {{task.title}}
+- kind: build
+- role: coder
+- category: {{task.work_category}}
+- depends_on: none
+- write_scope: {{task.visible_scope}}
+- TASK: Do the goal of the task statement at the end of this plan, so that every criterion holds, and write the tests for it.
+  Also read:
+  {{task.read_also}}
+  Every criterion that a test can pin gets one test, through the commands the criteria name and each named for its criterion; write none for behaviour the criteria do not state. Write the tests in NEW files only, in the places for new tests: {{task.new_tests}}. A criterion marked `[measured]` gets no test (the engine measures it), and a criterion marked `[judged]` gets none. Change an existing test only as the lines below allow; with none, keep every existing test as it is.
+- DELIVERABLE: the change and its new tests, in the write scope.
+- SCOPE: only the write scope.
+- VERIFY: {{task.checks}}
+- STOP WHEN: the checks pass.
+
+### checks
+- label: The project's checks
+- kind: acceptance
+- exclusive: {{task.exclusive_names}}
+- depends_on: work
+- write_scope: nothing
+- TASK: the script runs the commands in VERIFY.
+- DELIVERABLE: every command exits 0.
+- SCOPE: the whole repository.
+- VERIFY: {{task.checks}}
+- STOP WHEN: every command exits 0.
+
+### review
+- label: Review
+- kind: review
+- role: reviewer
+- answer_check: card-table
+- depends_on: checks
+- write_scope: nothing
+- TASK: Read the task statement at the end of this plan, then the whole change, and give a verdict: does the change do what each criterion says, within the constraints?
+  The engine ran the checks named in the earlier nodes before it called you, and every one exited 0, or you would not have been called; you do not need their output and must not ask for it.
+  You cannot run commands here and must not ask for a way to: judge by reading the change and the task statement.
+  The verdict covers the stated criteria and constraints only; anything else worth saying goes on a line that starts `NOTE:` and does not change the verdict.
+  Ask the coordinator (`NEEDS COORDINATOR:`) only when the task statement contradicts itself.
+- DELIVERABLE: the findings and the verdict.
+- SCOPE: read only.
+- VERIFY: none
+- STOP WHEN: you have given the verdict.
+
+### final
+- label: Final checks, nothing repaired
+- kind: script
+- exclusive: {{task.exclusive_names}}
+- depends_on: review
+- skip_if_same_tree: checks
+- write_scope: nothing
+- STEPS: {{task.checks_script}}
+
+## Task statement
+
+{{task.goal}}
+
+Criteria:
+
+{{task.criteria}}
+
+Constraints:
+
+{{task.constraints}}
+
+{{task.other_sections}}
+'''
+
 CODE_SEAL = '''# Plan: the hidden tests of {{task.title}}
 
 Task `{{task.id}}`, revision {{task.revision}}, type {{task.type}}. Repository: `{{REPO}}`, branch `{{BRANCH}}`.
@@ -483,10 +562,11 @@ Constraints:
 {{task.other_sections}}
 '''
 
-TEMPLATES = {'code.md': CODE, 'code-seal.md': CODE_SEAL, 'experiment.md': EXPERIMENT, 'merge-clean.md': MERGE_CLEAN,
+TEMPLATES = {'code.md': CODE, 'code-simple.md': CODE_SIMPLE, 'code-seal.md': CODE_SEAL, 'experiment.md': EXPERIMENT, 'merge-clean.md': MERGE_CLEAN,
              'merge-conflict.md': MERGE_CONFLICT}
 
-FOLDER_README = ("# Templates\n\nPlan templates for `pangoloop task`: `code.md` (the work on a code task), `code-seal.md` (the hidden\n"
+FOLDER_README = ("# Templates\n\nPlan templates for `pangoloop task`: `code.md` (the work on a code task), `code-simple.md` (the same with no sealed tests: the coder writes the tests\n"
+                 "and the engine checks them; used when the task's `seal` is `off`), `code-seal.md` (the hidden\n"
                  "tests of a code task, written before the work) and `experiment.md` (a change, a measurement and a report),\n"
                  "`merge-clean.md` and `merge-conflict.md` (`pangoloop task merge`: a verified task replayed onto a branch that has moved).\n"
                  "`pangoloop task plan <task file>` prints the plan a template makes from a task file, and starts nothing.\n"

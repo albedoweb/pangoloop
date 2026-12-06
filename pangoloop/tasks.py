@@ -29,7 +29,7 @@ NAME_PATTERN = re.compile(r'[A-Za-z0-9-]+')
 TYPES = ('code', 'experiment')
 REQUIRED = ('id', 'type', 'title', 'write_scope')
 OPTIONAL = ('revision', 'depends_on', 'read_also', 'budget_usd', 'limit_minutes', 'ui', 'exclusive', 'new_tests', 'tests_compile',
-            'tests_may_change', 'measure_paths', 'measure_minutes', 'seal')
+            'tests_may_change', 'measure_paths', 'measure_minutes', 'seal', 'keep_scenarios')
 EXPERIMENT_ONLY = ('measure', 'seeds_work', 'seeds_held_out')
 FIELDS = REQUIRED + OPTIONAL + EXPERIMENT_ONLY
 SECTIONS = ('Goal', 'Acceptance criteria', 'Constraints')   # required; `Notes` is optional
@@ -71,6 +71,7 @@ class Task:
     budget_usd: float | None = None
     limit_minutes: int | None = None
     ui: bool = False
+    keep_scenarios: bool = False   # the passing scenarios of the `[interface]` requirements are kept as test files of the project
     exclusive: list = dataclasses.field(default_factory=list)
     measure: str | None = None
     seeds_work: int | None = None
@@ -354,6 +355,8 @@ def _check_header(values: dict, where: dict, close_line: int, broken: set = froz
         bad('budget_usd', 'a number above 0', '2.0')
     if 'limit_minutes' in values and not (_is_integer(values['limit_minutes']) and values['limit_minutes'] > 0):
         bad('limit_minutes', 'an integer above 0', '90')
+    if 'keep_scenarios' in values and not isinstance(values['keep_scenarios'], bool):
+        bad('keep_scenarios', 'true or false', 'false')
     if 'ui' in values and not isinstance(values['ui'], bool):
         bad('ui', 'true or false', 'false')
     if 'seal' in values and values['seal'] not in ('full', 'off'):
@@ -574,7 +577,7 @@ def parse(text: str, path: str | None = None) -> Task:
     task = Task(id=values['id'], type=values['type'], title=values['title'].strip(), write_scope=values['write_scope'],
                 revision=values.get('revision', 1), depends_on=values.get('depends_on', []),
                 read_also=values.get('read_also', []), budget_usd=values.get('budget_usd'),
-                limit_minutes=values.get('limit_minutes'), ui=values.get('ui', False),
+                limit_minutes=values.get('limit_minutes'), ui=values.get('ui', False), keep_scenarios=values.get('keep_scenarios', False),
                 exclusive=values.get('exclusive', []), measure=values.get('measure'), seeds_work=values.get('seeds_work'),
                 seeds_held_out=values.get('seeds_held_out'), body='\n'.join(body_lines),
                 sections={name: found[0] for name, found in sections.items()}, criteria=criteria, lines=where, path=path,

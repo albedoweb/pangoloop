@@ -399,6 +399,25 @@ def work_tree(repo: str, folder: str, exclude: str | None) -> str:
     return git(repo, 'write-tree', env=env).stdout.strip()
 
 
+def tree_fingerprint(repo: str, folder: str) -> str | None:
+    """The id of the tree of the working files (tracked and untracked ones that git does not ignore; the run folder left out), made
+    through an index file of its own in the run folder. None when git could not make it: a caller then takes the trees as different."""
+    index = os.path.join(folder, 'fingerprint.index')
+    env = dict(os.environ, GIT_INDEX_FILE=index)
+    exclude = exclusion(repo, folder)
+    try:
+        if os.path.exists(index):
+            os.remove(index)   # a fresh index each time: a file deleted since the last one must not stay in it
+        added = run_git(['git', 'add', '-A', '--', '.'] + ([f':(exclude){exclude}'] if exclude else []), cwd=repo, env=env,
+                        capture_output=True, text=True)
+        if added.returncode:
+            return None
+        done = run_git(['git', 'write-tree'], cwd=repo, env=env, capture_output=True, text=True)
+    except OSError:
+        return None
+    return done.stdout.strip() or None if not done.returncode else None
+
+
 def exclusion(repo: str, folder: str) -> str | None:
     """The run folder as a path relative to the repository, when it lies inside it (it is never part of a checkpoint)."""
     relative = os.path.relpath(os.path.realpath(folder), repo)
@@ -670,7 +689,7 @@ def _begin(run, options: dict, state: dict | None, notes: list[str]) -> tuple[di
         if node['id'] in carried:
             record['status'] = 'accepted'
         else:
-            record.update(status='pending', commit=None, segment=None, changed=False, checkpoint=None, reason=None)
+            record.update(status='pending', commit=None, segment=None, changed=False, checkpoint=None, reason=None, tree=None, skipped=None)
             if options.get('reset_rounds'):
                 record.update(fix_base=record['fix_rounds'], review_rounds=0, acceptance_rounds=0)
         nodes[node['id']] = record
