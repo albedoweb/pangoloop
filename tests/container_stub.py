@@ -113,7 +113,10 @@ def start(container: str) -> int:
     for line in (info.get('env') or '').splitlines():
         key, _, value = line.partition('=')
         env[key] = value
-    os.setpgrp()
+    try:   # a session leader (the engine starts the runtime with a new session) may not change its group on Linux
+        os.setpgrp()
+    except OSError:
+        pass
     with open(os.path.join(STATE, container, 'started'), 'w') as handle:
         handle.write(str(os.getpid()))
     done = subprocess.run(['sh', '-c', info['command']], cwd=workdir, env=env)
