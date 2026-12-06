@@ -268,7 +268,8 @@ def merge_plan(job: Job, template: str, commit: str) -> str:
             text = handle.read()
     except OSError:
         raise tasks.TaskError([taskstages.missing_template_fault(template, path)]) from None
-    for setting in ('checks', 'hidden_command') if ctx.task.type == 'code' else ('checks',):
+    sealed = ctx.task.type == 'code' and taskstages.seal_mode(ctx.task, settings) == 'full'
+    for setting in ('checks', 'hidden_command') if sealed else ('checks',):
         if setting not in settings:
             raise tasks.TaskError([f'the merge run needs the setting `{setting}` in the [tasks] table of pangoloop.toml, and there '
                                    f'is none; add a line such as `{taskstages.EXAMPLE_OF[setting]}`'])
@@ -278,7 +279,7 @@ def merge_plan(job: Job, template: str, commit: str) -> str:
     extra = taskstages.extras(ctx.task, ctx.cfg)
     verify = [f'`{command}`' for command in settings['checks']]
     steps = [f'run `{command}`' for command in settings['checks']]
-    if ctx.task.type == 'code':
+    if sealed:
         hidden = f"pangoloop sealed run {extra['sealed_key']} -- '{settings['hidden_command']}'"
         verify.insert(0, f'`{hidden}`')
         steps.append(f'run `{hidden}`')
@@ -371,7 +372,7 @@ def rerun_final_checks(job: Job, name: str, folder: str, result: dict) -> tuple[
 def run_merge(job: Job, tip: str, conflict: bool) -> tuple[str | None, list[str], str]:
     """The isolated run from the base `tip`. (the tree of its result or None, the lines that say why not, the run's name)."""
     ctx = job.ctx
-    if ctx.task.type == 'code' and not taskstages.key_exists(ctx.key):
+    if ctx.task.type == 'code' and taskstages.seal_mode(ctx.task, ctx.cfg.tasks) == 'full' and not taskstages.key_exists(ctx.key):
         raise StageError(f'the sealed set {ctx.key} does not exist, and the checks of a merge run on a moved branch need it; seal the '
                          f'task again (`pangoloop task seal {job.task_path}`)', 1)
     intent_path = os.path.join(job.folder, RUN_INTENT_FILE)

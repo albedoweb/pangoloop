@@ -71,7 +71,7 @@ import threading
 import time
 import urllib.parse
 
-from pangoloop import children as procs, config, costs, guard, isolation, paths, projectenv, resume, roles as role_files, rulings, scopecheck, slots, slottrees, sparse, steps
+from pangoloop import children as procs, config, costs, guard, isolation, paths, project, projectenv, resume, roles as role_files, rulings, scopecheck, slots, slottrees, sparse, steps
 from pangoloop import answercheck, leftovers
 from pangoloop.plan import (category_toolsets, placeholder_refusal, must_change, CONTRACT, DEFAULT_MAX_FIX_ROUNDS, DEFAULT_ROUTE, FIELDS, FINDING_LINE,
                            FOR_COORDINATOR, FOR_PERSON, MAX_REPAIRS, ASK_LINE, fix_limit, exclusive_names, ROUTES, VERDICT, Scope, find_request,
@@ -131,6 +131,8 @@ ENFORCE_SCOPE = os.environ.get('PANGOLOOP_ENFORCE_SCOPE', '1') != '0'
 MAX_FILES_LISTED = 30   # files named in a prompt or a reason; the rest is "and N more"
 INTEGRATION_CHECK = os.environ.get('SG_INTEGRATION_CHECK', '').strip()   # a shell command, or nothing
 INTEGRATION_CHECK_SECONDS = LIMITS['integration_check_seconds']
+MEASURE_COMMAND = 'pangoloop task measure '   # a plan's command that measures a requirement of the card (pangoloop/measure.py)
+MEASURE_OUTER_SECONDS = 600 * 60 + 120             # the command ends itself at the card's `measure_minutes` (at most 600); this is only the outer net
 ACCEPTANCE_SECONDS = LIMITS['acceptance_seconds']   # limit of one command of an acceptance node
 TOLERATED_LINES = 40   # the lines of a tolerated command's output (`~cmd` in an acceptance node) kept and shown to a later review node
 RULINGS_CHARS = LIMITS['rulings_chars']   # up to this many characters every ruling goes into a prompt in full
@@ -437,6 +439,8 @@ def write_result(run: 'Run', verdict: str, status: dict) -> None:
               'resumes': len(run.segments) - 1}
     run.check_leftovers()   # idempotent: the processes a worker left in the run's trees, once the sessions have ended however the run ended
     result['leftovers'] = list(getattr(run, 'leftover_processes', []))
+    if getattr(run, 'leftover_ended', None):
+        result['leftovers_ended'] = list(run.leftover_ended)   # what the end of the run ended; `leftovers` is what still works
     if getattr(run, 'leftover_terminal', None):
         result['leftovers_left_alone'] = list(run.leftover_terminal)
     if getattr(run, 'leftover_helpers', 0):
@@ -524,6 +528,8 @@ class Run:
         self.prior_waited = 0.0                 # the seconds the earlier segments spent waiting for answers (not counted in the above)
         self.idle_since: float | None = None    # when every unfinished node began to wait for an answer (monotonic), else None
         self.waited_total = 0.0                 # this segment's closed waiting seconds
+        self.measured_total = 0.0               # this segment's seconds in commands that measure a requirement (not counted in `run_seconds`)
+        self.prior_measured = 0.0               # the same of the earlier segments
         self.idle_lock = threading.Lock()
         self.slot, self.slot_lock = 0, None     # the run's slot, taken below once the plan and the configuration are found sound
         self.isolated =bool(saved.get('isolated')) if saved else (ISOLATED and resume_options is None)
@@ -653,7 +659,8 @@ class Run:
             self.progress = seed['nodes']
             self.segments = seed['segments']
             self.prior_waited = sum(float(item.get('waited_seconds') or 0) for item in self.segments)
-            self.prior_seconds = max(0.0, sum(float(item.get('seconds') or 0) for item in self.segments) - self.prior_waited)
+            self.prior_measured = sum(float(item.get('measured_seconds') or 0) for item in self.segments)
+            self.prior_seconds = max(0.0, sum(float(item.get('seconds') or 0) for item in self.segments) - self.prior_waited - self.prior_measured)
             self.plan_changes = seed['plan_changes']
             self.records = seed['records']
             self.command_log = list(seed.get('commands') or [])
@@ -791,17 +798,18 @@ class Run:
         if getattr(self, 'leftover_checked', False):
             return
         self.leftover_checked = True
-        self.leftover_processes, self.leftover_terminal, self.leftover_error = [], [], None
+        self.leftover_processes, self.leftover_terminal, self.leftover_error, self.leftover_ended = [], [], None, []
         try:
             helpers = leftovers.helper_patterns(CONFIG)
-            found = leftovers.in_trees(leftovers.trees_of_run(self.out, self.state_dict()), exclude=leftovers.recorded_pids(RUNS), helpers=helpers)
+            found = leftovers.in_trees(leftovers.trees_of_run(self.out, self.state_dict()), exclude=leftovers.recorded_pids(RUNS), helpers=helpers, also=[self.out])
             if CONFIG.leftovers == 'end' and found:
                 ended, alone = leftovers.end(list(found))
+                self.leftover_ended = list(ended)
                 for label in ended:
                     print(f'leftovers: ended {label}', flush=True)
                 for line in alone:
                     print(f'leftovers: left alone {line}', flush=True)
-                found = leftovers.in_trees(leftovers.trees_of_run(self.out, self.state_dict()), exclude=leftovers.recorded_pids(RUNS), helpers=helpers)
+                found = leftovers.in_trees(leftovers.trees_of_run(self.out, self.state_dict()), exclude=leftovers.recorded_pids(RUNS), helpers=helpers, also=[self.out])
             self.leftover_processes, self.leftover_terminal, self.leftover_error = list(found), list(found.terminal), found.error
             self.leftover_helpers = len(found.helpers)   # the runner's own helpers: counted, never a leftover
             said = leftovers.sentence(found)
@@ -943,6 +951,7 @@ class Run:
             if self.segments:   # the seconds of this segment so far: a resume adds them to the run's time (`run_elapsed`)
                 self.segments[-1]['seconds'] = round(time.monotonic() - self.segment_began, 1)
                 self.segments[-1]['waited_seconds'] = round(self.waited_now(), 1)
+                self.segments[-1]['measured_seconds'] = round(self.measured_total, 1)
             for _ in range(5):
                 try:
                     return copy.deepcopy({
@@ -1618,7 +1627,7 @@ class Run:
         """The run's WORKING seconds over all segments: the earlier segments' (a resume carries them over; the time between a
         stop and a resume is not counted) and this one's so far, less the seconds in which every unfinished node waited for
         the answer to a request. The wall time is in the segments' `seconds`; the waited part in their `waited_seconds`."""
-        return self.prior_seconds + (time.monotonic() - self.segment_began) - self.waited_now()
+        return self.prior_seconds + (time.monotonic() - self.segment_began) - self.waited_now() - self.measured_total
 
     def check_time_limit(self, node_id: str | None) -> None:
         """Before a worker starts and before each command of a script, acceptance or integration step: when the run's time
@@ -2057,7 +2066,7 @@ class Run:
         self.records.append(record)
         self.save_state()
 
-    def shell(self, command: str, cwd: str, kind: str = 'command', node_id: str | None = None) -> tuple[int, str, int]:
+    def shell(self, command: str, cwd: str, kind: str = 'command', node_id: str | None = None, timeout: float | None = None) -> tuple[int, str, int]:
         """One shell command in `cwd`, with the limit SG_ACCEPTANCE_SECONDS and its output (stdout and stderr together)
         captured. Returns (exit code, output, seconds). A command past the limit is stopped with everything under it and
         exits 124. Used by the acceptance node and by the `run` step of a script node. Before it starts, the run's time limit is
@@ -2069,7 +2078,7 @@ class Run:
                                 text=True, start_new_session=True, env=self.child_env(cwd=cwd))   # a group of its own: the leader of it is the shell;
         key = self.child_started(process.pid, kind, command)
         try:
-            output, _ = process.communicate(timeout=ACCEPTANCE_SECONDS)
+            output, _ = process.communicate(timeout=timeout or ACCEPTANCE_SECONDS)
             code = process.returncode
         except subprocess.TimeoutExpired:
             kill_command(process.pid)   # the whole tree and group: a test runner has children
@@ -2080,6 +2089,9 @@ class Run:
             COMMANDS.discard(process.pid)
             self.child_ended(key)
         seconds = round(time.time() - began)
+        if MEASURE_COMMAND in command:   # the seconds of a measured requirement's command do not count toward `run_seconds`
+            with self.idle_lock:
+                self.measured_total += seconds
         self.note_spend(output or '', node_id, kind, command, code, seconds)   # the whole output, not the stored tail
         if kind != 'acceptance command':   # an acceptance node keeps its commands in its rounds (`acceptance`)
             self.note_command(node_id, kind, command, began, code, seconds)
@@ -2225,6 +2237,11 @@ class Run:
             print(f"{node['id']}: script failed: {failure.splitlines()[0]}", flush=True)
         return ok
 
+    def check_retries(self) -> int:
+        """`[tasks] check_retries`: how often a failing acceptance command is run again before it counts as failed (0 when unset)."""
+        value = project.read_table(self.project, 'tasks').get('check_retries') if self.project else 0
+        return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 3 else 0
+
     def run_acceptance(self, node: dict) -> bool:
         """A node with the role `acceptance` is done by the script, with no model (added 2026-11-16:
         nodes check themselves cheaply, the full acceptance runs once, at the end, and a failure goes
@@ -2253,13 +2270,22 @@ class Run:
                     tolerated = command.lstrip().startswith('~')
                     if tolerated:
                         command = command.lstrip()[1:].strip()
-                    code, output, seconds = self.shell(command, self.repo, 'acceptance command', node['id'])
+                    measuring = MEASURE_COMMAND in command
+                    code, output, seconds = self.shell(command, self.repo, 'acceptance command', node['id'], MEASURE_OUTER_SECONDS if measuring else None)
+                    retries = []
+                    # a failing command that is not tolerated and not a sealed check is run again, `[tasks] check_retries` times at most
+                    while code != 0 and not tolerated and 'sealed run' not in command and not measuring and len(retries) < self.check_retries():
+                        retries.append({'exit': code, 'seconds': seconds})
+                        code, output, seconds = self.shell(command, self.repo, 'acceptance command', node['id'])
                     # `tail` (the last 2,000 characters of the output) is a record for the viewer; no prompt reads it
                     entry['commands'].append({'command': command, 'started': getattr(self.holder, 'command_started', None),
                                               'exit': code, 'seconds': seconds, 'tail': output[-2000:]})
+                    if retries:
+                        entry['commands'][-1]['retries'] = retries
                     if tolerated:
                         entry['commands'][-1].update(tolerated=True, last_lines=output.strip().splitlines()[-TOLERATED_LINES:])
-                    print(f"{node['id'] + ' ' + command[:44]:<60}exit={code:<4}{seconds:>6}s" + ('  (tolerated)' if tolerated else ''), flush=True)
+                    print(f"{node['id'] + ' ' + command[:44]:<60}exit={code:<4}{seconds:>6}s" + ('  (tolerated)' if tolerated else '')
+                          + (f"  (passed on retry {len(retries)})" if retries and code == 0 else f"  ({len(retries)} retries)" if retries else ''), flush=True)
                     if code != 0 and not tolerated:
                         failures.append((command, code, output[-3000:]))
                         if 'sealed run' in command:
@@ -2664,6 +2690,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict = run.execute()
     finally:
         run.leave_as_uncommitted()   # whatever happened, the repository folder shows the accepted work
+        run.check_leftovers()   # also when the run raised: its sessions have ended whichever way
     run.check_leftovers()   # before the trees go back to their slot: whatever a worker left running in them is said (or ended)
     if run.isolated and verdict == 'verified':
         verdict = run.make_result(verdict)   # the accepted work becomes one commit on the result branch

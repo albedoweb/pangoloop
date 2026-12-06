@@ -45,6 +45,7 @@ WORKER_KINDS = ('baseline', 'build', 'review')           # the kinds that have a
 ROLE_KINDS = ('build', 'review')                         # what a role file may say in `kind:` (a baseline uses a build role)
 HEADER_KEYS = ('kind', 'category', 'description')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+ADD_SUFFIX = '.add.md'                                   # `<role>.add.md`: a project's addition to a role, appended after the role's text
 SKIPPED = ('readme.md',)                                 # the folder's own README is not a role
 
 # What the engine adds for a node of kind `review`, whatever the role says (the engine reads the verdict from the answer with
@@ -83,6 +84,7 @@ class RoleSet(dict):
         super().__init__()
         self.folder = folder
         self.problems: dict[str, str] = {}
+        self.additions: dict[str, str] = {}   # role name -> the text of `<role>.add.md`
 
     def unknown(self, name: str, node_id: str) -> str:
         found = ', '.join(sorted(self)) or 'none'
@@ -139,6 +141,16 @@ def load(folder: str) -> RoleSet:
         return found
     for entry in entries:
         path = os.path.join(folder, entry)
+        if entry.endswith(ADD_SUFFIX) and len(entry) > len(ADD_SUFFIX) and os.path.isfile(path):
+            try:
+                with open(path, encoding='utf-8') as handle:
+                    text = handle.read().strip()
+            except (OSError, UnicodeDecodeError) as error:
+                found.problems[entry[:-3]] = f'cannot be read: {error}'
+                continue
+            if text:
+                found.additions[entry[:-len(ADD_SUFFIX)]] = text
+            continue
         if not entry.endswith('.md') or entry.lower() in SKIPPED or not os.path.isfile(path):
             continue
         name = entry[:-3]
@@ -151,6 +163,9 @@ def load(folder: str) -> RoleSet:
             found.problems[name] = str(fault)
         except (OSError, UnicodeDecodeError) as error:
             found.problems[name] = f'cannot be read: {error}'
+    for name, text in found.additions.items():   # the addition goes after the role's own text, in every prompt that uses the role
+        if name in found:
+            found[name].prompt = found[name].prompt + '\n\n' + text
     return found
 
 
@@ -211,5 +226,7 @@ def main(argv: list[str]) -> int:
         print(f'  {role.name:<22} {", ".join(role.kinds):<13} {role.category or "-":<9} {role.description}  [{os.path.relpath(role.path, folder)}]')
     for name, problem in found.problems.items():
         print(f'  {name:<22} NOT USABLE: {problem}')
+    for name in found.additions:
+        print(f'  {name + ADD_SUFFIX:<22} addition to the role {name}' + ('' if name in found or name == 'reader' else ' (no such role file: not used)'))
     print('built-in (plans with `role: baseline|build|review` and no `kind`): the same name, no extra prompt')
     return 0

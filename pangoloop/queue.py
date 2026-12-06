@@ -28,6 +28,7 @@ Every stage a tick starts is idempotent: a dispatcher that dies at any point lea
 from which the next one goes on, and before a run is started the runs folder is searched for a live run with the task's labels.
 """
 import argparse
+import collections
 import contextlib
 import dataclasses
 import fcntl
@@ -44,7 +45,7 @@ import time
 from datetime import datetime, timezone
 
 import pangoloop
-from pangoloop import config, costs, detach, isolation, killpoint, lifecycle, paths, preflight, readgate, requests, resume, sealed, slots, status, store, taskstages, tasks
+from pangoloop import children, config, costs, detach, isolation, killpoint, lifecycle, paths, preflight, readgate, requests, resume, sealed, slots, status, store, taskstages, tasks
 
 STATUS_VERSION = 2   # 2: the state `blocked` (a task that only waits), `reading` and `sealing` mean a live reader or seal run; `baseline` has the source
 ASKS_VERSION = 1
@@ -58,7 +59,7 @@ WORK = ('sealing', 'running', 'waiting', 'verified', 'merging')   # states in wh
 RESET_RESULT = {'result_commit': None, 'result_branch': None, 'outcome': None, 'hidden_seen': None, 'merge': None, 'merge_failed': False,
                 'merge_error': None, 'merge_waiting': None, 'retry_at': 0, 'recheck': None, 'run_intent': None, 'stale_check': None,
                 'reason_kind': None, 'hidden_seen_nodes': None, 'hidden_seen_text': None, 'seen_accepted': None,
-                'hold_at_end': None, 'hold_reason': None, 'accepted_missed': None}
+                'hold_at_end': None, 'hold_reason': None, 'accepted_missed': None, 'measured': None}
 MERGE_NAMES = ('merge_task',)   # the function of pangoloop.taskmerge the queue calls (see merge_function)
 SEAL_TRIES = 2
 READ_ROUNDS = 2
@@ -128,6 +129,27 @@ def hold_sentence(kind: str, info: dict) -> str:
     return f'the type {kind} is held by {(info or {}).get("by") or "someone"}' + (f': {reason}' if reason else '')
 
 
+SWEEP_SECONDS = 60          # the dispatcher's look for what ended runs left running
+SWEEP_WINDOW = 24 * 3600    # runs that ended within this many seconds are swept
+
+
+def sweep_file() -> str:
+    return os.path.join(queue_folder(), 'leftover-sweep.json')
+
+
+def sweep_alive(queue: 'Queue', view: 'View') -> tuple[int | None, str | None]:
+    """(processes still found for the last run of the task at the last sweep, the time of that sweep); (None, None) when the task's last
+    run has not ended or the sweep has not seen it. `queue status` reads the small file and lists no process."""
+    name = view.facts.get('run') or view.facts.get('failed_run')
+    if not name or view.state in ('running', 'waiting') or not os.path.exists(os.path.join(queue.runs, name, 'result.json')):
+        return None, None
+    data = load_json(sweep_file())
+    seen = ((data or {}).get('runs') or {}).get(name) if isinstance(data, dict) else None
+    if not isinstance(seen, dict) or not isinstance(seen.get('alive'), int):
+        return None, None
+    return seen['alive'], data.get('at')
+
+
 def queue_folder() -> str:
     explicit = os.environ.get('PANGOLOOP_QUEUE', '').strip()
     if explicit:
@@ -187,6 +209,95 @@ def state_of(events: list[dict]) -> str | None:
     return next((item['state'] for item in reversed(events) if item.get('state')), None)
 
 
+EVENT_SINK = None   # set by the dispatcher (`serve`) to the function that gets (event, previous state) for every event this process appends
+
+
+def asks_opened_by(event: dict) -> list[str]:
+    """The ids of the asks an event opens (the asks `asks_data` makes from the task's state), as far as the event itself says."""
+    task, state, facts = event.get('id'), event.get('state'), event.get('facts') or {}
+    found = []
+    if state == 'failed':
+        found.append(f'{task}:failed')
+    if state == 'held' and facts.get('reason_kind') == 'read_faults':
+        found.append(f'{task}:read-faults')
+    if state == 'returned' and (facts.get('reader') or facts.get('card_fault_text')):
+        found.append(f'{task}:returned')
+    if facts.get('baseline_fault'):
+        found.append(f'{task}:baseline')
+    if state == 'verified' and facts.get('outcome') == 'missed':
+        found.append(f'{task}:missed')
+    if facts.get('merge_failed'):
+        found.append(f'{task}:merge-failed')
+    if facts.get('merge_waiting'):
+        found.append(f'{task}:merge-waiting')
+    return found
+
+
+class EventHook:
+    """`[hooks] on_event`: the command is called once for each event, in order, from one thread that is fed by a queue of its own, so a slow
+    command never delays the dispatcher. The event is JSON on stdin. A failure or a timeout is printed and appended to `hooks.log`."""
+
+    def __init__(self, root: str, command: str, timeout: int) -> None:
+        self.root, self.command, self.timeout = root, command, timeout
+        self.waiting: collections.deque = collections.deque()
+        self.wake = threading.Condition()
+        self.closed = False
+        self.thread = threading.Thread(target=self.work, name='event-hook', daemon=True)
+        self.thread.start()
+
+    def push(self, event: dict, previous: str | None) -> None:
+        item = {'task': event.get('id'), 'revision': event.get('revision'), 'state': event.get('state'), 'previous': previous, 'who': event.get('who'),
+                'why': event.get('why'), 'at': event.get('at'), 'asks': asks_opened_by(event)}
+        with self.wake:
+            self.waiting.append(item)
+            self.wake.notify()
+
+    def work(self) -> None:
+        while True:
+            with self.wake:
+                while not self.waiting and not self.closed:
+                    self.wake.wait()
+                if not self.waiting:
+                    return
+                item = self.waiting.popleft()
+            self.call(item)
+
+    def call(self, item: dict) -> None:
+        what = None
+        try:
+            process = subprocess.Popen(self.command, shell=True, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       start_new_session=True)
+            try:
+                process.communicate(json.dumps(item, ensure_ascii=False).encode(), timeout=self.timeout)
+                if process.returncode:
+                    what = f'exited {process.returncode}'
+            except subprocess.TimeoutExpired:
+                what = f'did not end in {self.timeout} seconds and was ended'
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                process.communicate()
+        except Exception as error:   # noqa: BLE001 (a hook that cannot be started is logged like one that fails)
+            what = f'could not be started: {type(error).__name__}'
+        if what:
+            line = f'queue: the hook on_event {what} (task {item["task"]}, state {item["state"]})'
+            print(line, flush=True)
+            try:
+                os.makedirs(queue_folder(), exist_ok=True)
+                with open(os.path.join(queue_folder(), 'hooks.log'), 'a') as handle:
+                    handle.write(f'{now()[0]} {line}\n')
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """Gives the thread up to the timeout to finish the events that wait; the thread is a daemon, so a hook that hangs does not hold the exit."""
+        with self.wake:
+            self.closed = True
+            self.wake.notify()
+        self.thread.join(self.timeout + 2)
+
+
 def append_event(task_id: str, revision: int, state: str | None, who: str, why: str, facts: dict | None = None,
                  expect: tuple | list | None = None) -> dict | None:
     """Writes one event under the file's lock and syncs it. With `expect` (states) nothing is written, and None is returned, when
@@ -197,7 +308,8 @@ def append_event(task_id: str, revision: int, state: str | None, who: str, why: 
         handle.seek(0)
         text = handle.read()
         events = parse_events(text)
-        if expect is not None and state_of(events) not in expect:
+        previous = state_of(events)
+        if expect is not None and previous not in expect:
             return None
         at, epoch = now()
         event = {'seq': len(events) + 1, 'at': at, 't': round(epoch, 3), 'id': task_id, 'revision': revision, 'state': state,
@@ -205,6 +317,11 @@ def append_event(task_id: str, revision: int, state: str | None, who: str, why: 
         handle.write(('\n' if text and not text.endswith('\n') else '') + json.dumps(event, ensure_ascii=False) + '\n')
         handle.flush()
         os.fsync(handle.fileno())
+    if EVENT_SINK is not None:
+        try:
+            EVENT_SINK(event, previous)
+        except Exception:   # noqa: BLE001 (a hook never stops the queue)
+            pass
     return event
 
 
@@ -370,17 +487,15 @@ def failure_facts(folder: str) -> tuple[str, dict]:
     for entry in result.get('acceptance') or []:
         for item in entry.get('commands') or []:
             if item.get('exit'):
-                commands.append({'node': entry.get('node'), 'command': str(item.get('command', ''))[:200], 'exit': item.get('exit'),
-                                 'tail': tail_lines(item.get('tail') or '')})
+                if not item.get('tolerated'):
+                    commands.append({'node': entry.get('node'), 'command': str(item.get('command', ''))[:200], 'exit': item.get('exit')})
     text = f'the run ended {verdict or "with no verdict"}'
     if result.get('reason'):
         text += f' ({result["reason"]})'
-    if nodes:
-        text += '; node' + ('s ' if len(nodes) > 1 else ' ') + ', '.join(nodes) + ' not accepted'
-    if commands:
-        first = commands[0]
-        last_line = (first['tail'].splitlines() or [''])[-1]
-        text += f'; node {first["node"]}: `{first["command"]}` exited {first["exit"]}: {last_line}'
+    listed = [line for line in taskstages.quiet_reasons(folder)[1:-1]]   # `node <id>: <state> (<class>)`, no output of any command
+    if listed:
+        text += '; ' + '; '.join(listed)
+    text += f'; the output is in the run folder {os.path.basename(folder.rstrip("/"))}'
     facts = {'verdict': verdict, 'reason': result.get('reason'), 'failed_nodes': nodes, 'failing_commands': commands}
     stopped = taskstages.limit_stop(folder)
     if stopped:
@@ -388,6 +503,28 @@ def failure_facts(folder: str) -> tuple[str, dict]:
                  f'goes on from them ({stopped["flag"]} {stopped["raised"] if stopped["raised"] is not None else "<more>"})')
         facts['limit_stop'] = stopped
     return text, facts
+
+
+REASON_PREFIXES = ('the run ended', 'node ', 'the run is verified')
+SET_CLASSES = (('do not compile', 'compile failure'), ('pass on the base', 'the hidden command passes'))
+
+
+def reason_lines(lines, name: str) -> list[str]:
+    """The lines of a failed run's outcome that are safe to put in an event, an ask or the status: the verdict and `node <id>: <state> (<class>)`,
+    never a command, a test line or compiler text. Anything else is left out, and the run folder is named."""
+    kept = [str(line).strip() for line in lines or [] if str(line).strip().startswith(REASON_PREFIXES) and '`' not in str(line)]
+    if not kept:
+        kept = ['the run ended without a verdict of its own']
+    return kept + [f'the output is in the run folder {name}']
+
+
+def set_failure_class(lines) -> str:
+    """The class of a sealed set that does not hold on a commit, from the sentences `check_set_on` returned: no output is quoted."""
+    first = str((lines or [''])[0])
+    for key, word in SET_CLASSES:
+        if key in first:
+            return word
+    return 'other'
 
 
 def git(cwd: str, *args: str) -> subprocess.CompletedProcess:
@@ -456,7 +593,7 @@ def recheck_refusal(view_id: str, name: str, folder: str) -> tuple[str | None, d
     if said is None:
         return f'the final node of {name} did not say which of its checks failed (it may have been refused before any ran); {retry}', None
     if 'sealed run' in said['step']:
-        return (f'the hidden tests failed in the final run ({said["first_line"]}): a hidden test that fails is the coder\'s or the test\'s fault, '
+        return (f'the hidden tests failed in the final run (the output is in the run folder {name}): a hidden test that fails is the coder\'s or the test\'s fault, '
                 f'not a flake; `queue rule {view_id} --drop-test <file> --reason ...` removes a wrong test; {retry}'), None
     return None, said
 
@@ -625,7 +762,8 @@ class Queue:
             if other is None:
                 found.append((None, f'it depends on {dep}, which is not in the queue'))
             elif not self.satisfied(other):
-                found.append((dep, f'it waits for {dep} ({other.state})'))
+                found.append((dep, f'it waits for {dep} ({other.state}); the wait ends when {dep} is {"done" if self.merging_on() else "done or verified"}, '
+                                   f'or with a new revision of it without that dependency'))
         if self.side_by_side():
             return found
         for other in self.ordered():
@@ -763,8 +901,17 @@ class Queue:
         for job in list(self.isolation_jobs.values()):
             job.join()
 
+    def seal_of(self, view: View) -> str:
+        """`full` or `off`: the card's `seal:`, else `[tasks] seal`, else `full`."""
+        try:
+            return taskstages.seal_mode(view.task, self.cfg.tasks)
+        except (taskstages.StageError, tasks.TaskError, OSError):
+            return 'full'
+
     def has_sealed_tests(self, view: View) -> bool:
-        """The task has sealed tests (or will: the project names hidden tests and the task is no experiment)."""
+        """The task has sealed tests (or will: the project names hidden tests, the task is no experiment and its `seal` is not `off`)."""
+        if self.seal_of(view) == 'off':
+            return False
         found = sealed.existing_store(self.root)
         if found and sealed.key_state(found, view.key) != 'gone':
             return True
@@ -796,7 +943,78 @@ class Queue:
                 line = f'queue: pass {name}: {type(error).__name__}: {facts_text(error, 300)}'
                 self.say(line)
                 print(line, file=sys.stderr, flush=True)
+        self.sweep_leftovers()   # at most once in SWEEP_SECONDS; its fault is a line, never a stop
         return self.log
+
+    def sweep_leftovers(self, force: bool = False) -> None:
+        """The dispatcher's sweep for processes that runs which ended in the last day left behind (`[limits] leftovers`): at most once in
+        SWEEP_SECONDS. A fault of the sweep is printed and never stops the dispatcher."""
+        last = status.mtime_of(sweep_file())   # the file's time, so that a dispatcher that makes a new Queue each pass still looks once a minute
+        if not force and last is not None and time.time() - last < SWEEP_SECONDS:
+            return
+        try:
+            self.sweep_leftovers_now()
+        except Exception as error:   # noqa: BLE001
+            line = f'queue: leftover sweep: {type(error).__name__}: {facts_text(error, 300)}'
+            self.say(line)
+            print(line, file=sys.stderr, flush=True)
+            try:   # the next try is in a minute, not at the next pass; what was known stays
+                old = load_json(sweep_file()) or {}
+                self.save_sweep(old.get('runs') or {}, old.get('at'))
+            except Exception:   # noqa: BLE001
+                pass
+
+    def sweep_leftovers_now(self) -> None:
+        """One `lsof` listing for all the runs that ended in the last SWEEP_WINDOW seconds (and none live): the processes found for each are ended
+        in mode `end` and counted; `leftover-sweep.json` in the queue folder keeps the counts and the time for `queue status` (`alive`)."""
+        from pangoloop import leftovers
+        now = time.time()
+        names = []
+        for name in sorted(os.listdir(self.runs)) if os.path.isdir(self.runs) else []:
+            folder = os.path.join(self.runs, name)
+            if name.startswith('.') or not os.path.isdir(folder):
+                continue
+            made = status.mtime_of(os.path.join(folder, 'result.json'))
+            if made is None or now - made > SWEEP_WINDOW or status.engine_alive(folder):
+                continue
+            names.append(name)
+        if not names:
+            self.save_sweep({})
+            return
+        listing = leftovers.snapshot()
+        helpers = leftovers.helper_patterns(self.cfg)
+        exclude = leftovers.recorded_pids(self.runs)
+        found_runs: dict[str, dict] = {}
+        for name in names:
+            folder = os.path.join(self.runs, name)
+            state = resume.read_state(folder)
+            if state is None:
+                continue
+            found = leftovers.in_trees(self.sweep_trees(folder, state, name), exclude=exclude, helpers=helpers, also=[folder], listing=listing)
+            ended: list[str] = []
+            if found and self.cfg.leftovers == 'end':
+                ended, _alone = leftovers.end(list(found))
+                for label in ended:
+                    self.say(f'queue: leftover sweep ended {label} of the run {name}')
+            alive = sum(1 for item in found if children.is_same_process(item))
+            found_runs[name] = {'alive': alive, 'ended': len(ended)}
+        self.save_sweep(found_runs)
+
+    def sweep_trees(self, folder: str, state: dict, name: str) -> list[str]:
+        """The trees of an ended run for the sweep. A slot's trees belong to the run only while no other run claims the slot: the next run's own
+        processes work there."""
+        from pangoloop import leftovers
+        number = state.get('slot') if state.get('trees') == 'slot' else None
+        claim = slots.read_claim(self.runs, number) if isinstance(number, int) else None
+        if claim and claim.get('run') != name:
+            copies = os.path.join(folder, 'wt')
+            found = [os.path.join(copies, item) for item in sorted(os.listdir(copies))] if os.path.isdir(copies) else []
+            return [path for path in found + [os.path.join(folder, 'root')] if os.path.isdir(path)]
+        return leftovers.trees_of_run(folder, state)
+
+    def save_sweep(self, found_runs: dict[str, dict], at: str | None = None) -> None:
+        os.makedirs(queue_folder(), exist_ok=True)
+        resume.write_json(sweep_file(), {'at': at or iso(time.time()), 'runs': found_runs})
 
     def work_parked(self) -> None:
         """Frees the slots whose parked run no judgement needs any more (before a ready task looks for a slot)."""
@@ -825,6 +1043,8 @@ class Queue:
             if self.reading_active() >= self.settings['max_reading']:
                 break
             if self.isolation_reasons(view) or self.type_hold(view):   # a reader is a model session too; a held type starts nothing
+                continue
+            if self.predecessor_edges(view):   # a reader must never see a tip that lacks a predecessor
                 continue
             if not self.card_passes(view):
                 continue
@@ -1015,6 +1235,22 @@ class Queue:
             return True
         return other.state == 'verified' and not self.merging_on()
 
+    def predecessor_edges(self, view: View) -> list[tuple[str | None, str]]:
+        """The reasons a task whose `depends_on` names a task that is not done (or verified, while the queue does not merge) is not read yet."""
+        found: list[tuple[str | None, str]] = []
+        try:
+            deps = view.task.depends_on
+        except (taskstages.StageError, tasks.TaskError, OSError):
+            return found
+        for dep in deps:
+            other = self.views.get(dep)
+            if other is None:
+                found.append((None, f'it depends on {dep}, which is not in the queue'))
+            elif not self.satisfied(other):
+                found.append((dep, f'it depends on {dep}, which is {other.state}; it is not read until {dep} is {"done" if self.merging_on() else "done or verified"}, '
+                                   'or until a new revision of it without that dependency is submitted'))
+        return found
+
     def seal_edges(self, view: View) -> list[tuple[str | None, str]]:
         found: list[tuple[str | None, str]] = []
         task = view.task
@@ -1022,9 +1258,11 @@ class Queue:
             other = self.views.get(dep)
             if other is None:
                 found.append((None, f'it depends on {dep}, which is not in the queue'))
-            elif not self.finished_for_order(other):
-                found.append((dep, f'its hidden tests are written on the tip of {self.settings["main_branch"]} and must see {dep}, which is '
-                                   f'{other.state}' + ('' if self.merging_on() else ' (the queue does not merge: `queue done` or the merge by hand first)')))
+            elif not self.satisfied(other):   # a dependency is met by a result in the base (or its branch), never by a task that ended without one
+                found.append((dep, f'it depends on {dep}, which is {other.state}; its hidden tests are written on the tip of {self.settings["main_branch"]} '
+                                   f'and must see {dep}, so it waits until {dep} is {"done" if self.merging_on() else "done or verified"}'
+                                   + ('' if self.merging_on() else ' (the queue does not merge: `queue done` or the merge by hand first)')
+                                   + f', or until a new revision of it without that dependency is submitted'))
         if self.side_by_side():
             return found
         for other in self.ordered():
@@ -1048,7 +1286,7 @@ class Queue:
         edges: dict[str, list[tuple[str, str]]] = {}
         for name, view in nodes.items():
             try:
-                raw = self.ready_edges(view) if view.state == 'ready' else ([] if taskstages.key_exists(view.key) else self.seal_edges(view))
+                raw = self.ready_edges(view) if view.state == 'ready' else ([] if taskstages.key_exists(view.key) and self.seal_of(view) == 'full' else self.seal_edges(view))
             except (taskstages.StageError, tasks.TaskError, OSError):
                 raw = []
             edges[name] = [(target, sentence) for target, sentence in raw if target in nodes and target != name]
@@ -1101,10 +1339,10 @@ class Queue:
         held = self.isolation_reasons(view)
         if held:
             return held
-        if taskstages.key_exists(view.key):
+        if taskstages.key_exists(view.key) and self.seal_of(view) == 'full':
             return []
         found = self.seal_blockers(view)
-        if not found and view.task.type != 'experiment' and self.sealing_active() >= self.settings['max_sealing']:
+        if not found and view.task.type != 'experiment' and self.seal_of(view) == 'full' and self.sealing_active() >= self.settings['max_sealing']:
             sealing = self.sealing_active()
             found.append(f'all {self.settings["max_sealing"]} sealing places are taken ({sealing} task{" is" if sealing == 1 else "s are"} sealing)')
         return found
@@ -1117,7 +1355,11 @@ class Queue:
             reasons = self.gate_reasons(current)
             if not reasons and current.state == 'submitted' and not self.card_passes(current):
                 continue   # reading is off: this is the first start for the task, and its card was found at fault
-            if not reasons:
+            if not reasons and self.seal_of(current) == 'off':   # no sealed tests: no seal run, no sealing state
+                self.event(current, 'ready', 'no sealed tests (`seal: off`): ' + ('on to the run' if current.state == 'blocked' else
+                           ('read; on to the run' if current.state == 'reading' else 'reading is off: on to the run')),
+                           {'type': current.task.type, 'title': current.task.title, 'seal': 'off'}, expect=(current.state,))
+            elif not reasons:
                 self.event(current, 'sealing', 'on to sealing' if current.state == 'blocked' else
                            ('read; on to sealing' if current.state == 'reading' else 'reading is off: on to sealing'), expect=(current.state,))
             elif current.state != 'blocked':
@@ -1205,7 +1447,7 @@ class Queue:
                 self.event(view, 'ready', 'sealed', dict(facts, seal_cost_usd=cost, seal_run=name), expect=('sealing',))
                 return False
             failures = view.facts.get('seal_failures', 0) + 1
-            why = 'the seal run ended without sealing: ' + facts_text(' | '.join(outcome.lines[:6]), 500)
+            why = 'the seal run ended without sealing: ' + facts_text(' | '.join(reason_lines(outcome.lines, name)), 500)
             if failures >= SEAL_TRIES:
                 self.event(view, 'returned', why, {'seal_failures': failures, 'seal_cost_usd': cost}, expect=('sealing',))
                 return False
@@ -1562,7 +1804,7 @@ class Queue:
                        dict(facts, verdict='no outcome'), expect=('running',))
             return
         facts.update(result_commit=found.get('commit'), result_branch=found.get('branch'), outcome=found.get('outcome'),
-                     hidden_seen=found.get('hidden_seen'), verified_by_run=name)
+                     hidden_seen=found.get('hidden_seen'), measured=found.get('measured'), verified_by_run=name)
         if found.get('hidden_seen') == 'yes' and not view.facts.get('seen_accepted'):
             # a worker used the hidden tests: the pass proves less, and a person judges it before the result merges (the branch stays)
             sentence = taskstages.hidden_seen_sentence(name, found.get('hidden_seen_text', ''), found.get('outcome') if view.facts.get('type') == 'experiment' else None)
@@ -1597,7 +1839,7 @@ class Queue:
         if mine is not None:   # a `rule --recheck` run that failed again: the same ask, with the number of the run; both outputs stay in the folders
             number = 1 + len([entry for entry in log if entry.get('attempt') == mine.get('attempt')])
             text = (f'the final checks failed again on the same result (run {number} of {RECHECK_LIMIT + 1}): '
-                    + (found['first_line'] if found else 'the final node did not say which check failed'))
+                    + ('the output is in the run folder ' + name if found else 'the final node did not say which check failed'))
             log = [dict(entry, result='failed', last_failure=(found or {}).get('handoff', '')[-300:]) if entry is mine else entry for entry in log]
             facts['rechecked'] = log
             self.event(view, 'failed', text, dict(facts, recheckable=self.recheckable(view, name, folder, log)), expect=('running',))
@@ -1843,7 +2085,7 @@ class Queue:
                    f'(attempt {view.facts.get("attempt", 1) + 1}) from the tip with the same sealed set (try {tries} of {limit})')
             state, facts = 'ready', {}
         else:
-            why = (f'{sentence}. Its sealed tests do not hold on the tip {tip[:10]} ({facts_text(" ".join(lines), 220)}), so the dispatcher seals them '
+            why = (f'{sentence}. Its sealed tests do not hold on the tip {tip[:10]} ({set_failure_class(lines)}), so the dispatcher seals them '
                    f'again on the tip (a new seal run replaces the set) and then runs the task again (try {tries} of {limit})')
             state = 'sealing'
             facts = {'reseal': True, 'seal_attempt': view.facts.get('seal_attempt', 1) + 1, 'seal_run': None, 'seal_intent': None, 'seal_base': None,
@@ -2083,7 +2325,8 @@ def closed_line(closed: list[str]) -> str:
 def end_task(queue: Queue, task_id: str, state: str, why: str, by: str, facts: dict | None = None, allowed: tuple | None = None) -> list[str]:
     view = need(queue, task_id)
     gives_up = state == 'cancelled' and (reader_returned(view) or card_returned(view))   # the way out of the ask `<task>:returned` that gives the card up
-    if (view.state in ('done', 'cancelled', 'returned') and not gives_up) or (allowed is not None and view.state not in allowed):
+    ended = ('done', 'cancelled') if state == 'cancelled' else ('done', 'cancelled', 'returned')   # a returned card can still be cancelled
+    if (view.state in ended and not gives_up) or (allowed is not None and view.state not in allowed):
         raise QueueError(f'the task {task_id} is {view.state}; it cannot be {state}')
     if append_event(task_id, view.revision, state, by, why, facts, expect=[view.state]) is None:
         raise QueueError(f'the task {task_id} changed state meanwhile; look at `pangoloop queue status` and try again')
@@ -2771,6 +3014,8 @@ def waits_for(queue: Queue, view: View) -> list[str]:
             return ['the queue is paused']
         if queue.isolation_reasons(view):
             return queue.isolation_reasons(view)
+        if queue.reading_on() and queue.predecessor_edges(view):
+            return [sentence for _, sentence in queue.predecessor_edges(view)]
         return [f'all {queue.settings["max_reading"]} reading places are taken'] if queue.reading_active() >= queue.settings['max_reading'] else []
     if reader_returned(view):
         return [f'a reader returned the card (`VERDICT: RETURN`): fix it and `queue submit` a higher revision, `queue rule {view.id} --accept-reading '
@@ -2882,8 +3127,10 @@ def _status_data(queue: Queue) -> dict:
                 'waits_for': waits_for(queue, view),
                 'readers': view.facts.get('read_readers') or None,
                 'works_beside': queue.beside(view), 'stale_check': view.facts.get('stale_check') if view.state == 'merging' else None,
+                'seal_base': view.facts.get('seal_base'), 'seal': queue.seal_of(view),
                 'last_event': {'at': last['at'], 'state': last.get('state'), 'who': last.get('who'), 'why': last.get('why')}}
         item['node_limit_seconds'], item['node_limit_from'] = queue.node_limit_of(view.facts.get('type'))
+        item['alive'], item['alive_at'] = sweep_alive(queue, view)   # processes the last run left, at the last sweep
         if view.state in ('running', 'waiting') and view.facts.get('run'):
             found = status.run_state(os.path.join(queue.runs, view.facts['run']))
             item['slot'] = (found['saved'] or {}).get('slot')   # a run whose folder is not there has none; `waits_for` says so
@@ -3023,12 +3270,16 @@ def show_status(data: dict) -> list[str]:
             if state == 'verified' and item.get('rechecked') and item['rechecked'][-1].get('result') == 'passed':
                 word += ' (rechecked)'   # the final checks failed once and passed on the same result by a ruling
             lines.append(f'  {item["id"]} r{item["revision"]}  {word:<9} since {item["since"]}  {facts_text(item["last_event"]["why"] or "", 140)}')
+            if item.get('seal_base'):
+                lines.append(f'      sealed on {item["seal_base"][:10]}')
             for allowed in item.get('allowed_write') or []:
                 lines.append(f'      {widened_line(allowed)}')
             if item.get('accepted_missed') and state in ('verified', 'merging', 'done'):
                 lines.append(f'      outcome missed; the whole result accepted by {item["accepted_missed"].get("by")}: {item["accepted_missed"].get("reason")}')
             if item.get('verified_by') and item.get('first_run') and item['verified_by'].startswith('final-'):   # the first run stays as it ended
                 lines.append(f'      verified by {item["verified_by"]}; the first run {item["first_run"]} ended not verified')
+            if item.get('alive') is not None:
+                lines.append(f'      alive: {item["alive"]} (processes of the last run still found at the sweep of {item.get("alive_at")})')
             for reason in item['waits_for']:
                 lines.append(f'      waits: {facts_text(reason, 200)}')
             if state != 'done':
@@ -3166,6 +3417,25 @@ def retry(queue: Queue, ask: str, note: str | None, by: str) -> list[str]:
 
 # ---------------------------------------------------------------- the dispatcher
 
+def start_hook(root: str, cfg) -> EventHook | None:
+    """The thread of `[hooks] on_event` for this dispatcher (None without the table); every event this process appends is given to it."""
+    global EVENT_SINK
+    command = cfg.hooks.get('on_event')
+    if not command:
+        EVENT_SINK = None
+        return None
+    hook = EventHook(root, command, cfg.hooks['timeout_seconds'])
+    EVENT_SINK = hook.push
+    return hook
+
+
+def stop_hook(hook: EventHook | None) -> None:
+    global EVENT_SINK
+    EVENT_SINK = None
+    if hook is not None:
+        hook.close()
+
+
 def serve(queue: Queue, once: bool, tick: float | None = None) -> int:
     folder = queue_folder()
     os.makedirs(folder, exist_ok=True)
@@ -3191,6 +3461,7 @@ def serve(queue: Queue, once: bool, tick: float | None = None) -> int:
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     seconds = tick if tick is not None else queue.settings['tick_seconds']
+    hook = start_hook(queue.root, queue.cfg)
     try:
         for sentence in check_templates_at_start(queue):
             print('pangoloop queue: ' + sentence, flush=True)
@@ -3227,7 +3498,11 @@ def serve(queue: Queue, once: bool, tick: float | None = None) -> int:
                 return 0
             queue.cfg = config.load()
             queue.settings = queue.cfg.queue
+            if (queue.cfg.hooks['on_event'], queue.cfg.hooks['timeout_seconds']) != (getattr(hook, 'command', None), getattr(hook, 'timeout', None)):
+                stop_hook(hook)
+                hook = start_hook(queue.root, queue.cfg)
     finally:
+        stop_hook(hook)
         handle.close()
 
 

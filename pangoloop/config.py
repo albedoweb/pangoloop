@@ -44,6 +44,8 @@ the command with a message and exit status 2, before anything runs.
     [isolation]                 # December 5, 2026 (pangoloop/isolation.py): mode = "off" | "warn" | "required", deny_read, allow_write,
                                 # writes = "open" | "confined", sealed_run
 
+    [hooks]                     # on_event: a shell command called with each queue event as JSON on stdin; timeout_seconds (1..600, default 60)
+
     [env]                       # variables added to every worker and command (December 3, 2026); the values may hold
     DATABASE_URL = "sqlite:///{run_dir}/db"   # {project} {run} {run_dir} {workspace} {slot}; no PANGOLOOP_ or SG_ names
 """
@@ -91,13 +93,14 @@ LIMITS = {
     'request_retries': ('PANGOLOOP_REQUEST_RETRIES', MAX_REQUEST_RETRIES, int),   # times one node may be retried in a run (`requests retry`)
     'max_workers_project': ('PANGOLOOP_MAX_WORKERS_PROJECT', None, int),   # model sessions at once over all runs of a runs folder
 }
-TOP_LEVEL = ('runner', 'routes', 'readers', 'limits', 'prices', 'paths', 'view', 'env', 'tasks', 'queue', 'engine', 'isolation')
+TOP_LEVEL = ('runner', 'routes', 'readers', 'limits', 'prices', 'paths', 'view', 'env', 'tasks', 'queue', 'engine', 'isolation', 'hooks')
+HOOKS_DEFAULTS = {'on_event': None, 'timeout_seconds': 60}   # `[hooks]`: a command the queue's dispatcher calls for each event it appends
 ENGINE_CHECK = True   # False: `load` does not compare `[engine] minimum` with the running engine (`--help`, and `doctor`, which does it as a check of its own)
 # `[queue]`: key -> default (read: None means "on when the project has readers")
 QUEUE_DEFAULTS = {'max_running': 3, 'ask_wait_hours': 12.0, 'default_budget_usd': None, 'default_limit_minutes': None, 'merge': 'off',
                   'main_branch': 'main', 'tick_seconds': 5.0, 'read': None, 'merge_retry_seconds': 60.0, 'max_reading': 3, 'max_sealing': 2,
                   'overlap': 'order', 'stale_retries': 1, 'read_gate': 'off'}
-TASKS_KEYS = ('checks', 'tests_compile', 'tests_compile_on_base', 'base_failure_reason', 'new_tests', 'hidden_tests', 'hidden_command', 'reports', 'merge_recheck')   # `[tasks]`: what the task templates need of the project
+TASKS_KEYS = ('checks', 'tests_compile', 'tests_compile_on_base', 'base_failure_reason', 'new_tests', 'hidden_tests', 'hidden_command', 'reports', 'merge_recheck', 'check_retries', 'test_paths', 'seal')   # `[tasks]`: what the task templates need of the project
 REPORTS_DEFAULT = 'reports'   # `[tasks] reports`: the folder under which an experiment task's report goes, `<folder>/<task id>/`
 
 
@@ -213,7 +216,7 @@ class Config:
         self.default_route: tuple[str, str] = DEFAULT_ROUTE
         self.limits: dict[str, int | float | None] = {}
         self.leftovers_helpers: list[str] = []     # `[limits] leftovers_helpers`: regular expressions of commands that are a runner's helpers, not leftovers
-        self.leftovers = 'report'                  # `[limits] leftovers`: what is done with processes a worker left in a run's trees (pangoloop/leftovers.py)
+        self.leftovers = 'end'                     # `[limits] leftovers`: what is done with processes a worker left in a run's trees (pangoloop/leftovers.py)
         self.limits_by_type: dict[str, int] = {}   # `[limits.by_type]`: task type -> node time limit in seconds (December 5, 2026)
         self.readers: dict[str, tuple[str, str, str | None]] = {}   # name -> (model, provider, runner or None)
         self.prices: dict[str, dict[str, float]] = {}
@@ -225,6 +228,7 @@ class Config:
         self.queue: dict = dict(QUEUE_DEFAULTS)  # `[queue]`: every key, the default where the file says nothing
         self.toolsets: str = TOOLSETS            # `[runner.hermes] toolsets`: the tool sets every worker is asked for (the built-in ones where the file says nothing)
         self.engine_minimum: str | None = None   # `[engine] minimum`: the oldest engine the project works with
+        self.hooks: dict = dict(HOOKS_DEFAULTS)  # `[hooks]`: on_event (a shell command or None), timeout_seconds
         self.isolation: dict = {}                # `[isolation]`: every key (pangoloop/isolation.py), the default where the file says nothing
         self.runner_settings: dict[str, dict] = {'hermes': {}, 'claude_code': {}}
         self.sources: dict[str, str] = {}
@@ -266,6 +270,9 @@ class Config:
         row('runner.hermes.toolsets', self.toolsets)
         if self.engine_minimum is not None:
             row('engine.minimum', self.engine_minimum)
+        for key, value in self.hooks.items():
+            if self.sources.get(f'hooks.{key}', 'default') != 'default':
+                row(f'hooks.{key}', value)
         for key, value in self.isolation.items():
             if key == 'mode' or self.sources.get(f'isolation.{key}', 'default') != 'default':
                 row(f'isolation.{key}', value)
@@ -504,6 +511,10 @@ def load(environ: dict | None = None, cwd: str | None = None, check_engine: bool
     for key in isolation.KEYS:
         config.sources[f'isolation.{key}'] = where if key in (data.get('isolation') or {}) else 'default'
 
+    config.hooks = parse_hooks(data.get('hooks'), path)
+    for key in HOOKS_DEFAULTS:
+        config.sources[f'hooks.{key}'] = where if key in (data.get('hooks') or {}) else 'default'
+
     # the queue of tasks
     config.queue = parse_queue(data.get('queue'), path)
     for key in QUEUE_DEFAULTS:
@@ -594,6 +605,11 @@ def parse_tasks(table, path: str | None) -> dict:
         raise SystemExit(f'{where}[tasks] must be a table with the keys {list(TASKS_KEYS)}'
                          + (nested_hints('tasks', set(TASKS_KEYS), table) if isinstance(table, dict) else ''))
     found: dict = {}
+    if 'seal' in table:
+        if table['seal'] not in ('full', 'off'):
+            raise SystemExit(f'{where}tasks.seal must be "full" (the default: a code task has sealed hidden tests) or "off" '
+                             f'(a code task has none unless its card says `seal: full`), got {table["seal"]!r}')
+        found['seal'] = table['seal']
     if 'merge_recheck' in table:
         value = table['merge_recheck']
         if isinstance(value, bool) or value not in (0, 1):
@@ -619,6 +635,23 @@ def parse_tasks(table, path: str | None) -> dict:
         found['checks'] = [command('checks', item) for item in value]
     if 'tests_compile' in table:
         found['tests_compile'] = command('tests_compile', table['tests_compile'])
+    if 'check_retries' in table:
+        value = table['check_retries']
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 3:
+            raise SystemExit(f'{where}tasks.check_retries must be a whole number from 0 (the default: a failing check fails its node at once) '
+                             f'to 3 (a failing check that is not tolerated and not a sealed check is run again that many times at most), got {value!r}')
+        found['check_retries'] = value
+    if 'test_paths' in table:
+        value = table['test_paths']
+        if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
+            raise SystemExit(f'{where}tasks.test_paths must be a list of folders or globs that say which files are tests, such as '
+                             f'["core/tests/", "page/tests/**/*.test.mjs"], got {value!r}')
+        for item in value:
+            parts = re.split(r'[\\/]+', item.strip())
+            if item.strip().startswith('/') or '..' in parts or item.strip() in ('.', './', '*', '**'):
+                raise SystemExit(f'{where}tasks.test_paths entry {item!r} must be written relative to the repository root and must not be '
+                                 'the whole repository, such as "core/tests/"')
+        found['test_paths'] = [item.strip() for item in value]
     if 'tests_compile_on_base' in table:
         value = table['tests_compile_on_base']
         if value not in ('must-pass', 'may-fail'):
@@ -666,6 +699,29 @@ def parse_tasks(table, path: str | None) -> dict:
         if hidden and (found['reports'] == hidden or found['reports'].startswith(hidden + '/')):
             raise SystemExit(f'{where}tasks.reports {value!r} lies inside tasks.hidden_tests {hidden!r}; an experiment report must not be put '
                              'where the hidden tests are kept')
+    return found
+
+
+def parse_hooks(table, path: str | None) -> dict:
+    """`[hooks]` with every key filled: `on_event` (a shell command, or none) and `timeout_seconds` (a whole number from 1 to 600, default 60).
+    A wrong key or value stops the command (exit 2)."""
+    where = f'{path}: ' if path else ''
+    found = dict(HOOKS_DEFAULTS)
+    if table is None:
+        return found
+    if not isinstance(table, dict) or sorted(set(table) - set(HOOKS_DEFAULTS)):
+        raise SystemExit(f'{where}[hooks] must be a table with the keys {list(HOOKS_DEFAULTS)}'
+                         + (nested_hints('hooks', set(HOOKS_DEFAULTS), table) if isinstance(table, dict) else ''))
+    if 'on_event' in table:
+        command = table['on_event']
+        if not isinstance(command, str) or not command.strip():
+            raise SystemExit(f'{where}hooks.on_event must be a shell command (non-empty text), got {command!r}')
+        found['on_event'] = command
+    if 'timeout_seconds' in table:
+        value = table['timeout_seconds']
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 600:
+            raise SystemExit(f'{where}hooks.timeout_seconds must be a whole number of seconds from 1 to 600, got {value!r}')
+        found['timeout_seconds'] = value
     return found
 
 

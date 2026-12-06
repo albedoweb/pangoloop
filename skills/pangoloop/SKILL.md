@@ -1,7 +1,7 @@
 ---
 name: pangoloop
 description: Run a piece of coding work as a graph of coding-agent nodes with the `pangoloop` command: parts that run side by side in their own git worktrees, scripted checks, an independent review by another model, and a local web page of the run. Use it when the user asks for a piece of work to be done by a team or graph of agents, in parallel parts, with checks and a review, or says "pangoloop". Do not use it for a change of one file, a question, or an exploration; do those directly.
-version: 0.3.17
+version: 0.3.19
 license: MIT
 ---
 

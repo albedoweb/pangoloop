@@ -1,6 +1,6 @@
 """A task a reader returned is an ask (December 5, 2026): `<task>:returned`, for the main agent, with the reader's answer and the three ways out;
 `queue rule --accept-reading --reason` revives the same revision (it is not read again); a return by hand is no ask. In the queue with the
-stand-in model, `read_gate = "verdict"`; every task depends on `zz`, which is held, so none goes past reading."""
+stand-in model, `read_gate = "verdict"`; every task's write scope meets that of `zz`, which is held, so none goes past reading."""
 import re
 import unittest
 
@@ -28,7 +28,7 @@ def scene():
     s.submit(tq.plain_task('zz'))
     s.ok('hold', 'zz')
     for name in ('acc', 'higher', 'gone', 'show', 'long', 'hand'):
-        s.submit(tq.plain_task(name, depends='[zz]'))
+        s.submit(tq.plain_task(name, scope=['src/zz/', f'src/{name}/']))   # a write scope that meets the held task's keeps each one blocked after reading
     s.until(lambda t: all(t[name]['state'] == 'returned' for name in ('acc', 'higher', 'gone', 'show', 'long')) and t['hand']['state'] == 'blocked',
             'the readers are done', seconds=420)
     s.ok('return', 'hand', '--reason', 'by hand')
@@ -100,7 +100,7 @@ class Returned(unittest.TestCase):
     def test_a_higher_revision_closes_the_ask(self):
         s = scene()
         self.assertIn('higher:returned', {item['id'] for item in s.asks()})
-        s.submit(tq.plain_task('higher', revision=2, depends='[zz]'))
+        s.submit(tq.plain_task('higher', revision=2, scope=['src/zz/', 'src/higher/']))
         s.until(lambda t: t['higher']['state'] == 'blocked' and t['higher']['revision'] == 2, 'revision 2 is read')
         self.assertNotIn('higher:returned', {item['id'] for item in s.asks()})
 
@@ -111,11 +111,12 @@ class Returned(unittest.TestCase):
         self.assertEqual(s.tasks()['gone']['state'], 'cancelled')
         self.assertNotIn('gone:returned', {item['id'] for item in s.asks()})
 
-    def test_cancel_of_a_task_returned_by_hand_is_still_refused(self):
+    def test_cancel_of_a_task_returned_by_hand_ends_it_cancelled(self):
         s = scene()
         done = s.q('cancel', 'hand')
-        self.assertEqual(done.returncode, 1)
-        self.assertIn('is returned; it cannot be cancelled', done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('returned -> cancelled', done.stdout)
+        self.assertEqual(s.tasks()['hand']['state'], 'cancelled')
 
     def test_accepting_needs_a_reason_then_the_same_revision_goes_on_and_is_not_read_again(self):
         s = scene()

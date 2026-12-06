@@ -21,7 +21,7 @@ import os
 import re
 import sys
 
-from pangoloop import costs, paths, requests, resume, rulings, status
+from pangoloop import costs, measure, paths, requests, resume, rulings, status
 from pangoloop.plan import exclusive_names, kind_of, parse_nodes
 
 REPORT_VERSION = 1
@@ -183,7 +183,9 @@ def acceptance_rounds(entries: list[dict]) -> list[dict]:
     rounds = []
     for entry in entries:
         failed = [str(item.get('command')) for item in entry.get('commands') or [] if item.get('exit') != 0]
-        rounds.append({'round': entry.get('round'), 'passed': not failed and bool(entry.get('commands')), 'failed_commands': failed})
+        late = [str(item.get('command')) for item in entry.get('commands') or [] if item.get('retries') and item.get('exit') == 0]
+        rounds.append({'round': entry.get('round'), 'passed': not failed and bool(entry.get('commands')), 'failed_commands': failed,
+                       'passed_on_retry': late})
     return rounds
 
 
@@ -373,6 +375,8 @@ def build(folder: str) -> dict:
             'frozen': dict(info.get('frozen') or {}),
             'nodes': nodes, 'requests': asks, 'rulings': len(rules), 'missing': gaps.listing(),
             'labels': {str(k): str(v) for k, v in (info.get('labels') or {}).items()} if isinstance(info.get('labels'), dict) else {}}
+    if measure.records_of(folder):   # only a run that measured requirements has the field: one record for each
+        report['measured'] = measure.records_of(folder)
     if info.get('trees_exclude'):   # only a run made with `[paths] trees_exclude` has the field: the paths no tree of it checked out
         report['trees_exclude'] = [str(item) for item in info['trees_exclude']]
     return report
@@ -415,10 +419,14 @@ def show(data: dict) -> None:
             extra.append('reviews ' + ', '.join(node['review_verdicts']))
         if node['acceptance_rounds']:
             extra.append('acceptance ' + ', '.join('pass' if r['passed'] else 'fail' for r in node['acceptance_rounds']))
+            for late in sorted({command for r in node['acceptance_rounds'] for command in r.get('passed_on_retry') or []}):
+                extra.append(f'passed only on a retry: {late}')
         usd = node['cost']['usd']
         secs = node['seconds']
         print(f"  {node['id']:<16} {node['state']:<10} {'-' if secs is None else f'{secs:g}s':>7} "
               f"{costs_column(node):>9}  " + '; '.join(extra))
+    for line in measure.record_lines(data.get('measured') or []):
+        print('  ' + line)
     waited = [r for r in data['requests']]
     if waited:
         print(f"requests: {len(waited)} ({sum(1 for r in waited if r['state'] == 'open')} open), rulings: {data['rulings']}")

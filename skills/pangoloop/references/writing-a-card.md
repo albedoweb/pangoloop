@@ -37,6 +37,7 @@ The header is a small subset of YAML (`task check` names the line of every fault
 - `write_scope`: every file or folder the coder may change. Never the whole repository, never the hidden tests folder.
 - `depends_on`: ids of cards that must be merged before this one is sealed. Never name a cancelled or returned card.
 - `new_tests`: where the new visible test files go, with `{id}` for the id; replaces the project's `[tasks] new_tests`. The test writers write new files only, and the files they write are frozen for the coder.
+- `tests_may_change`, `measure_paths`, `measure_minutes`: for a card with measured requirements. `measure_paths` are paths the result's diff may not touch (the measuring script and what it measures with); `tests_may_change` names existing tests the card may change or delete; `measure_minutes` limits one measured command (1 to 600, default 30). See `## Requirements` below and docs/REFERENCE.md.
 - `read_also`, `budget_usd`, `limit_minutes`, `ui`, `exclusive`, `tests_compile`: as in SETUP.md.
 
 The body has `## Goal`, `## Acceptance criteria` and `## Constraints`, and may have `## Notes` and any other `## ` section; each reaches every worker and reader. A sound order: Goal, Today, a section named for what it holds when the task adds a rule or an API ("The rule", "API"), Acceptance criteria, Constraints, Notes. Do not use a heading that a plan splits at (`## Nodes`, `## Task statement`); `task check` refuses it. No line may be longer than the limit `task check` states (1200 characters; keep well under it, and break a long item into a lead line and indented continuation lines).
@@ -44,6 +45,8 @@ The body has `## Goal`, `## Acceptance criteria` and `## Constraints`, and may h
 **Goal.** Say in the first sentence what will be true afterwards. The cause of the problem comes after it. A reader must be able to tell from the Goal alone whether a diff is the task or something else. State exceptions here if the criteria have any, and promise nothing the rule does not guarantee.
 
 **Today.** How the code is now: file, function, what was printed, which tests pin the present state. Then one paragraph that starts "Must not change:" and says, concretely, what stays as it is. It binds the reviewer as hard as a criterion, so set each of its clauses against each criterion before you keep it. Write each thing that stays as its own sentence, because the reviewer answers one line for each.
+
+**Requirements with numbers.** `## Requirements` may stand in place of `## Acceptance criteria`. An item may start with `[measured]`, `[interface]` or `[judged]`. A `[measured]` item has the continuation lines `command: `cmd``, `n: 200` and `band: 40..65`; the command's last output line must be `VALUE <number>`, and it gets `PANGOLOOP_SEED_BASE` and `PANGOLOOP_N`. The engine measures it (node `measured`), no test is written for it. `[interface]` and `[judged]` are read as plain criteria for now; a judged one never blocks the merge.
 
 **Acceptance criteria.** Numbered `1.`, `2.`, `3.` in order (the numbering is checked); a continuation line belongs to its item. Two to five are usual. Each criterion:
 

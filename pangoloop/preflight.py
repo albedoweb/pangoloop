@@ -91,7 +91,7 @@ def reader_text() -> str:
     if 'reader' in found.problems:
         raise ValueError(f'{found.folder}/reader.md cannot be used: {found.problems["reader"]} (`pangoloop task templates --write reader` '
                          'puts the shipped text back)')
-    return BUILTIN_TEXT
+    return BUILTIN_TEXT + ('\n\n' + found.additions['reader'] if 'reader' in found.additions else '')
 
 
 def prompt_for(path: str, text: str | None = None, gate: str | None = None) -> str:

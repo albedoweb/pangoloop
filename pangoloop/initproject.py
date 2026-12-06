@@ -72,6 +72,8 @@ FOLDER_READMES = {
               "which kinds of node it may be used with, its category (which picks the model route) and a one-line\n"
               "description; the rest of the file is the prompt the engine puts before the node's task.\n\n"
               "    ---\n    kind: build\n    category: deep\n    description: one line for lists\n    ---\n    You are ...\n\n"
+              "To add a paragraph of your own to a role without copying its text, write `<name>.add.md` (no header, only the text): it is\n"
+              "appended after the role's text in every prompt that uses the role, `reader` included. `pangoloop doctor` names the additions.\n\n"
               "The files copied here by `pangoloop init` are examples; edit them or add your own, and use a role in a plan as\n"
               "`kind: build` and `role: <name>`. `pangoloop roles` lists them.\n\n"
               "Git does NOT ignore this folder: roles are worth committing. If you would rather not, add the folder to\n"
@@ -139,6 +141,8 @@ def render(preset: str, runner: str | None, routes: list[str], readers: list[str
               '# [tasks]', '# checks = ["python3 -m unittest"]          # format, lint, the test suite',
               '# tests_compile = "python3 -m compileall -q tests"   # exits 0 when the tests compile (may be left out)',
               '# tests_compile_on_base = "must-pass"   # "may-fail": for a compiled language, where a test that names what the task adds cannot compile on the base',
+              '# check_retries = 0                      # 0 to 3: how often a failing check of an acceptance node is run again before it counts as failed',
+              '# test_paths = ["tests/"]                # folders or globs that say which files are tests; with it `task diff-guard` refuses a run that deletes, weakens or skips an existing test',
               '# new_tests = ["tests/{id}_*.rs"]         # where a task\'s new visible test files go ({id} is the task id); a task header\'s new_tests: replaces it',
               '# hidden_tests = "tests/hidden"             # a folder in the repository where hidden tests are put when they run',
               '# hidden_command = "python3 -m unittest discover -s tests/hidden"   # runs the hidden tests in a copy that has them',

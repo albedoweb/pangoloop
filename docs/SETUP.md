@@ -9,8 +9,8 @@ You need Python 3.11 or newer, `git`, and either Claude Code (`claude` on the PA
 The engine is one command on a machine, not a folder inside each project. Install it from a tagged release with either tool:
 
 ```
-uv tool install git+https://github.com/albedoweb/pangoloop@v0.3.17
-pipx install git+https://github.com/albedoweb/pangoloop@v0.3.17
+uv tool install git+https://github.com/albedoweb/pangoloop@v0.3.19
+pipx install git+https://github.com/albedoweb/pangoloop@v0.3.19
 ```
 
 From a local checkout: `uv tool install <path to a checkout>`. To move to a newer release, upgrade on purpose: `uv tool upgrade pangoloop` (or `pipx upgrade pangoloop`); if you pinned a tag as above, name the newer tag in a new `install --force` instead. `pangoloop version` prints the version, and `pangoloop version --json` prints one object with the `version`, the `package` (the folder the running package was loaded from) and the `python` that runs it, which is what to look at when two copies may be installed.
@@ -266,6 +266,7 @@ The header is a small fixed subset of YAML: `key: value` lines, with a list on o
 | `exclusive` | names; the check nodes of this task and of any other run that names one take turns |
 | `new_tests` | a list of path patterns (with `{id}`) for the new visible test files of this task; replaces `[tasks] new_tests` |
 | `tests_compile` | a command, or `none`; replaces `[tasks] tests_compile` for this task |
+| `seal` | `full` or `off`; `off`: no sealed tests for this task (no seal run, no `hidden` node in its plan, no hidden command in its merge checks); replaces `[tasks] seal` for this task |
 | `measure`, `seeds_work`, `seeds_held_out` | experiments only (see below) |
 
 Each criterion is checkable by a command or by reading one named output, with numbers for the smallest case. The tests are written before the work, so a criterion must be checkable through commands and interfaces that exist at the base, or the task must name exactly the new interface (command, function signature, file format) the tests may rely on. With a compiled language, a test against an interface that does not exist yet cannot compile at the base: leave `tests_compile` unset for such tasks (the check that the hidden command fails on the base still holds, since a test that does not compile fails). `pangoloop task check tasks/tokenizer-fix.md` lists the faults of the file. `task plan` prints the plan that would run and starts nothing. `task read` has the readers named in `[readers]` look for contradictions first; it gates nothing.
@@ -550,6 +551,15 @@ When a cost reads "not known", `pangoloop report <run>` and `pangoloop queue led
 | `stale_retries` | 1 | with `overlap = "merge"`: how many times a task whose merge did not pass is run again from the new tip (or sealed again) by the dispatcher; 0 fails it at once |
 | `read_gate` | `"off"` | what the readers' result can stop: `"off"` goes on whatever they say and asks no verdict; `"verdict"` asks for `VERDICT: RETURN` and holds nothing on counts (start with this one); `"contradiction"` holds a task in which a reader found a contradiction; `"any"` holds a task for any fault, no readable `COUNT:` line, or readers that did not answer (the ask `<task>:read-faults`; see "What the readers find") |
 
+**The table `[hooks]`** of `pangoloop.toml` (only the dispatcher, `queue serve`, reads it):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `on_event` | none | a shell command the dispatcher calls once for each queue event it appends (a state change, an ask opened), in order, one at a time, from a background thread, so a slow command never delays the dispatcher. The event is JSON on its stdin: `task`, `revision`, `state` (the new one, or null), `previous` (the state before), `who`, `why`, `at`, `asks` (the ids of the asks the event opens). The working folder is the project root |
+| `timeout_seconds` | 60 | whole seconds from 1 to 600 the command may take; a command that runs longer is ended |
+
+A command that exits non-zero or times out is printed in the dispatcher's output and appended to `.pangoloop/queue/hooks.log`; it never stops the dispatcher. When the dispatcher ends, the thread is given up to `timeout_seconds` to finish the events still waiting. Without the table nothing is called.
+
 ### Environment variables
 
 The settings above have their own variables. These are the others.
@@ -620,17 +630,17 @@ A build folder belongs to ONE tree. A build tool that compares file times can ju
 
 ## What a worker left running
 
-The engine stops what it starts itself. A command a worker starts under the Hermes runner is started by the shared gateway process instead, so nothing ties it to the run: a long measurement, a dev server or a test watcher can go on in the run's tree after `pangoloop stop`, a normal end or a node limit stop, and with `[paths] trees = "slot"` the next task is then given that tree. The engine therefore looks at the run's trees once its sessions have ended (the workspace, the node worktrees, and every tree of its slot) for processes of the same user whose current directory is inside them. One `lsof` call (macOS) or `/proc` (Linux) does it, about half a second.
+The engine stops what it starts itself. A command a worker starts under the Hermes runner is started by the shared gateway process instead, so nothing ties it to the run: a long measurement, a dev server or a test watcher can go on in the run's tree after `pangoloop stop`, a normal end or a node limit stop, and with `[paths] trees = "slot"` the next task is then given that tree. The engine therefore looks at the run's trees once its sessions have ended (the workspace, the node worktrees, and every tree of its slot) for processes of the same user whose current directory is inside them, or whose command line names a path inside them or inside the run's own folder (`runs/<name>`), whatever their current directory is. One `lsof` call (macOS) or `/proc` (Linux) and one `ps` call do it, about half a second.
 
 `[limits] leftovers` (or `PANGOLOOP_LEFTOVERS`) says what is done:
 
 ```toml
 [limits]
-leftovers = "report"   # "report" (default): say it; "end": end the provably-same ones; "wait": do not hand out a tree they work in
+leftovers = "end"   # "end" (default): end the provably-same ones; "report": only say it; "wait": do not hand out a tree they work in
 ```
 
-- `report`: the run's output, `result.json` (`leftovers`), `pangoloop stop` and `pangoloop cleanup` say "N processes still work in this run's trees: <pid> <command>, ...; end them with `pangoloop cleanup <run> --leftovers`". The queue puts the same sentence in an event of the task, and a task that starts in a tree with such processes says so in its start event.
-- `end`: the engine ends them at the end of a run and before it takes a slot's tree.
+- `report` (the setting before 0.3.18, now to be chosen): the run's output, `result.json` (`leftovers`), `pangoloop stop` and `pangoloop cleanup` say "N processes still work in this run's trees: <pid> <command>, ...; end them with `pangoloop cleanup <run> --leftovers`". The queue puts the same sentence in an event of the task, and a task that starts in a tree with such processes says so in its start event.
+- `end` (default): the engine ends them at every end of a run (verified or not, failed, stopped, a time limit, a seal or merge run) and before it takes a slot's tree. `pangoloop stop` ends them after the stop and then says what is still alive. The dispatcher also sweeps, at most once a minute, the runs that ended in the last 24 hours with one listing, and ends what it finds; `queue status` (and `--json`) shows `alive: N` for each task whose last run has ended: the processes still found for that run at the last sweep, with the time of the sweep.
 - `wait`: the queue does not start a task while the tree it would take has such processes; `waits_for` says so, and the ask `slot-<n>:leftovers` names the command.
 
 A helper is a process that a runner starts for its own use and reaps itself, such as the language servers Hermes starts for its file tools; it is found in a tree like any process but is listed apart, as one short clause ("N helpers of the runner are left alone (tsserver x12, ...)"), and is never ended and never a reason for `wait`. The Hermes runner names the commands under the `lsp` folders of its home; the Claude Code runner names none (we do not know of any that `claude -p` leaves); a project adds its own with `[limits] leftovers_helpers = ["<regex>", ...]`, matched against the whole command (a bad expression is a configuration error). A sentence names at most eight processes and cuts each command at 80 characters.
@@ -678,7 +688,7 @@ A node's `state` is `waiting`, `running`, `integrating`, `accepted`, `failed`, `
 
 `pangoloop requests show <run> <id> [--json]` prints one request in full: the node, the worker, whom it is for, when it was asked, its state, its whole text, and the answer with the time it was given. With `--json` it is one object with the fields below and `answer`, `answer_tail`, `escalated_at`, `escalation_note`, `no_answer_at`, `retry_asked_at`, `retry_by`, `retry_note` and `retried_at` (null when there is none). It exits 2 when the run has no such request. `pangoloop requests list <run> --json` prints one JSON object per line, oldest first, for every request of the run (nothing when there are none). `pangoloop requests wait <run> --json [--for person|coordinator|any]` waits and prints one line, the oldest open request, and exits 0. When the run is over it prints `{"run_over": true, "run": "<name>", "verdict": "<word>" | null}` and exits 3. A request object has the fields `id` (such as `a-1`: the node and a number), `node`, `for` (`person` or `coordinator`), `question` (the node's words), `asked_at`, and `state` (`open`, `answered`, or what the engine recorded), `worker`, `worker_kind`, `answered_at` and `answered_by`. Answer with `pangoloop requests answer <run> <id> --text "..." [--by person] [--unfreeze <path>]`.
 
-`pangoloop report <run> --json` prints one object, `report_version` 1; fields are only added within a version. Its top-level fields are `report_version`, `run`, `state`, `verdict`, `stop_reason`, `started`, `ended`, `wall_seconds`, `waited_seconds`, `working_seconds`, `isolated`, `base`, `result_branch`, `result_commit`, `landed`, `landed_at`, `landed_on`, `slot`, `limits`, `project_wait_seconds`, `runner`, `cost`, `unattributed_usd`, `tokens`, `sessions`, `model_calls`, `frozen`, `nodes`, `requests`, `rulings`, `missing` and `labels`. Each node has its state, seconds, repair rounds, review verdicts, acceptance rounds, integration facts, scope checks, cost, tokens and its `workers` (model, provider, seconds, tokens, cost). A value the engine could not record is null, and `missing` says which and why. It exits 2 when the folder is no run.
+`pangoloop report <run> --json` prints one object, `report_version` 1; fields are only added within a version. Its top-level fields are `report_version`, `run`, `state`, `verdict`, `stop_reason`, `started`, `ended`, `wall_seconds`, `waited_seconds`, `working_seconds`, `isolated`, `base`, `result_branch`, `result_commit`, `landed`, `landed_at`, `landed_on`, `slot`, `limits`, `project_wait_seconds`, `runner`, `cost`, `unattributed_usd`, `tokens`, `sessions`, `model_calls`, `frozen`, `nodes`, `requests`, `rulings`, `missing` and `labels`; a run that measured requirements of its card (`pangoloop task measure`) also has `measured`, one record for each: `item`, `text`, `value`, `n`, `seed_base`, `band`, `seconds`, `inside`, `outside_by`, `command`, `exit`. Each node has its state, seconds, repair rounds, review verdicts, acceptance rounds, integration facts, scope checks, cost, tokens and its `workers` (model, provider, seconds, tokens, cost). A value the engine could not record is null, and `missing` says which and why. It exits 2 when the folder is no run.
 
 ## A check whose files the workers do not see
 

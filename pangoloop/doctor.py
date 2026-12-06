@@ -331,6 +331,20 @@ def template_check(root: str) -> list[dict]:
     return rows
 
 
+def role_additions_check(root: str) -> list[dict]:
+    """A row that names the role additions (`<role>.add.md`) the project has, so that nobody wonders where a prompt's last paragraph comes from."""
+    from pangoloop import project, roles
+    try:
+        found = roles.load(project.folder(root, 'roles'))
+    except Exception:   # noqa: BLE001 (a check that cannot run is no row)
+        return []
+    if not found.additions:
+        return []
+    names = ', '.join(f'{name}{roles.ADD_SUFFIX}' + ('' if name in found or name == 'reader' else ' (no role file of that name: not used)')
+                      for name in found.additions)
+    return [{'check': 'roles', 'state': OK, 'detail': f'additions appended to the role text: {names}'}]
+
+
 def run_checks(root: str, live: bool) -> list[dict]:
     rows, cfg = project_checks(root)
     rows += runner_checks(cfg)
@@ -340,6 +354,7 @@ def run_checks(root: str, live: bool) -> list[dict]:
     rows += isolation_checks(cfg, root, live)
     rows += ignore_check(root)
     rows += template_check(root)
+    rows += role_additions_check(root)
     return rows
 
 

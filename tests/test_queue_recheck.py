@@ -311,7 +311,7 @@ class Refusals(unittest.TestCase):
             'the review': (self.words(review='failed'), None, 'the review (node review) did not pass: that is a judgement of the result, not a flake'),
             'an earlier node and the final': (self.words(review='failed', final='failed'), ANSWER.format(step='run `sh flaky.sh`'), 'the review (node review) did not pass'),
             'the hidden step of the final': (self.words(final='failed'), ANSWER.format(step="run `pangoloop sealed run k -- 'x'`"),
-                                             'the hidden tests failed in the final run (run `pangoloop sealed run k -- \'x\'`: exit 1, 2s)'),
+                                             'the hidden tests failed in the final run (the output is in the run folder task-x-r1)'),
             'a final that said nothing': (self.words(final='failed'), None, 'the final node of task-x-r1 did not say which of its checks failed'),
         }
         for name, (words, answer, sentence) in cases.items():

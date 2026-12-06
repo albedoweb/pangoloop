@@ -83,7 +83,7 @@ verified, a live engine holds it, or the repository or branch is not the run's.
 `pangoloop.toml` `[limits]`: `max_cost_usd` (no new worker starts once the known cost is over it; it does not stop a worker that is
 running and does not count a model with no price, so it is a brake, not a guarantee), `max_turns`, `node_limit_seconds` (a task type can have its own in `[limits.by_type]`, for example `experiment = 10800`),
 `reader_seconds` (default 1800: the time one reader's session may take; a reader over it counts as one that did not answer),
-`leftovers` ("report", "end" or "wait": what is done about processes a worker left running in a run's trees),
+`leftovers` ("end" (default), "report" or "wait": what is done about processes a worker left running in a run's trees),
 `max_parallel` (default 3), `max_fix_rounds` (default 2), `run_seconds` (engine seconds over all segments; reached, no new worker or
 command starts and the run ends not verified, reason `time limit`), `max_workers_project` (model sessions at once over all runs of the
 project). `PANGOLOOP_MAX_COST_USD`, `PANGOLOOP_RUN_SECONDS` and `PANGOLOOP_MAX_WORKERS_PROJECT` override the file; the flags

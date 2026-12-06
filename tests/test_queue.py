@@ -707,7 +707,7 @@ def blocked_dependency():
     script['contains:/tasks/wb/r1.md'] = [{'sleep': 3}]
     s.script(script)
     s.submit(plain_task('wa'))
-    s.submit(plain_task('wb', depends='[wa]'))
+    s.submit(plain_task('wb', scope=['src/wb/', 'src/wa/']))   # its write scope meets wa's: it is read, then blocked until wa is merged
     server = s.serve()
     # the dispatcher is killed in the middle of a task that waits, not in the middle of starting wa's run (a kill there leaves a run the
     # event does not know of, which only a slow start used to hide): wa must be recorded as running first
@@ -1013,7 +1013,7 @@ class WaitingStates(unittest.TestCase):
         self.assertEqual(item['state'], 'blocked')
         self.assertTrue(any('wa' in reason for reason in item['waits_for']), item['waits_for'])
         self.assertTrue(any(line.startswith('  wb r1  blocked') for line in f.blocked_text.splitlines()), f.blocked_text)
-        self.assertIn('waits: its hidden tests are written on the tip of', f.blocked_text)
+        self.assertIn('waits: the earlier task wa', f.blocked_text)
         self.assertEqual(f.blocked_json['reading'], 0, 'no reader lives')
 
     def test_a_dispatcher_killed_while_a_task_waits_is_replaced_without_a_second_read(self):
@@ -1354,12 +1354,14 @@ class FailedTasks(unittest.TestCase):
         failed = next(e for e in f.f1_events if e['state'] == 'failed')
         self.assertEqual(failed['who'], 'dispatcher')
         self.assertIn('node hidden', failed['why'])
-        self.assertIn('exited 1', failed['why'])
+        self.assertIn('(tests failed)', failed['why'])
+        self.assertIn('the output is in the run folder', failed['why'])
+        self.assertNotIn('FAILED', failed['why'])
+        self.assertNotIn('AssertionError', failed['why'])
         self.assertIn('hidden', failed['facts']['failed_nodes'])
         command = failed['facts']['failing_commands'][0]
         self.assertEqual(command['node'], 'hidden')
-        self.assertIn('FAILED', command['tail'])
-        self.assertIn('AssertionError', command['tail'])
+        self.assertNotIn('tail', command)
         self.assertEqual(failed['facts']['failed_run'], 'task-f1-r1')
 
     def test_asks_show_a_requests_and_the_dispatchers_asks_together(self):
@@ -1984,7 +1986,7 @@ class QueueData(unittest.TestCase):
         self.assertEqual(task_of(overlap, 'over1')['blocks'], ['over2', 'zed'])
         self.assertEqual(task_of(overlap, 'over2')['blocks'], [])
         self.assertEqual(task_of(blocked, 'wa')['blocks'], ['wb'])
-        self.assertIn('must see wa', task_of(blocked, 'wb')['waits_for'][0])
+        self.assertIn('the earlier task wa', task_of(blocked, 'wb')['waits_for'][0])
         for data in (overlap, blocked):
             for item in data['tasks']:
                 for name in item['blocks']:

@@ -25,7 +25,7 @@ class Help(unittest.TestCase):
             self.assertIn('example', pangoloop(*args).stdout, args)
 
     def test_version_and_unknown_command(self):
-        self.assertEqual(pangoloop('version').stdout.strip(), 'pangoloop 0.3.17')
+        self.assertEqual(pangoloop('version').stdout.strip(), 'pangoloop 0.3.19')
         self.assertEqual(pangoloop('nonesuch').returncode, 2)
         self.assertEqual(pangoloop().returncode, 2)
         self.assertEqual(pangoloop('run', 'only-one-argument').returncode, 2)

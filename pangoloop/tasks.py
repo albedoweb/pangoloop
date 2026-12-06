@@ -28,13 +28,17 @@ ID_PATTERN = re.compile(r'[a-z][a-z0-9-]{0,59}')
 NAME_PATTERN = re.compile(r'[A-Za-z0-9-]+')
 TYPES = ('code', 'experiment')
 REQUIRED = ('id', 'type', 'title', 'write_scope')
-OPTIONAL = ('revision', 'depends_on', 'read_also', 'budget_usd', 'limit_minutes', 'ui', 'exclusive', 'new_tests', 'tests_compile')
+OPTIONAL = ('revision', 'depends_on', 'read_also', 'budget_usd', 'limit_minutes', 'ui', 'exclusive', 'new_tests', 'tests_compile',
+            'tests_may_change', 'measure_paths', 'measure_minutes', 'seal')
 EXPERIMENT_ONLY = ('measure', 'seeds_work', 'seeds_held_out')
 FIELDS = REQUIRED + OPTIONAL + EXPERIMENT_ONLY
 SECTIONS = ('Goal', 'Acceptance criteria', 'Constraints')   # required; `Notes` is optional
 MAX_LINE = LONG_LINE   # preflight.LONG_LINE: a worker's file tool cuts a longer line, and the static check of a plan warns on it
 WHOLE_REPOSITORY = ('.', '/', '*', '**', './')
-LIST_FIELDS = ('depends_on', 'write_scope', 'read_also', 'exclusive', 'new_tests')
+LIST_FIELDS = ('depends_on', 'write_scope', 'read_also', 'exclusive', 'new_tests', 'tests_may_change', 'measure_paths')
+KINDS = ('measured', 'interface', 'judged')   # the tag an item of the requirements may start with
+MEASURE_MINUTES = 30                          # the default running time limit of one measured command
+BAND = re.compile(r'^(-?\d+(?:\.\d+)?)\s*\.\.\s*(-?\d+(?:\.\d+)?)$')
 
 
 class TaskError(Exception):
@@ -49,6 +53,10 @@ class TaskError(Exception):
 class Criterion:
     number: int
     text: str   # the item's text, continuation lines included, without the number
+    kind: str | None = None        # `measured`, `interface` or `judged` (the tag at the start of the item), else None: a plain criterion
+    command: str | None = None     # a measured item: the command between backticks
+    n: int | None = None           # a measured item: how many runs or samples (passed to the command as PANGOLOOP_N)
+    band: tuple | None = None      # a measured item: (low, high), the value must lie in it, ends included
 
 
 @dataclasses.dataclass
@@ -74,6 +82,10 @@ class Task:
     path: str | None = None
     new_tests: list | None = None      # header `new_tests:`: where new visible test files go (replaces `[tasks] new_tests`); None: not given
     tests_compile: str | None = None   # header `tests_compile:`: a command, or `none` (replaces `[tasks] tests_compile`); None: not given
+    tests_may_change: list = dataclasses.field(default_factory=list)   # existing tests (paths or quoted globs) the task may change or delete
+    measure_paths: list = dataclasses.field(default_factory=list)      # paths (folder prefixes or globs) the result's diff may not touch
+    measure_minutes: int = MEASURE_MINUTES                             # the running time limit of one measured command
+    seal: str | None = None            # header `seal: full | off`: whether the task has sealed tests (wins over `[tasks] seal`); None: not given
 
 
 # ---------------------------------------------------------------- the header
@@ -344,6 +356,8 @@ def _check_header(values: dict, where: dict, close_line: int, broken: set = froz
         bad('limit_minutes', 'an integer above 0', '90')
     if 'ui' in values and not isinstance(values['ui'], bool):
         bad('ui', 'true or false', 'false')
+    if 'seal' in values and values['seal'] not in ('full', 'off'):
+        bad('seal', 'full (sealed hidden tests) or off (no sealed tests)', 'off')
     for key in LIST_FIELDS:
         if key in values and not (isinstance(values[key], list) and all(isinstance(item, str) for item in values[key])):
             bad(key, 'a list of text entries', '[a, b]')
@@ -373,6 +387,15 @@ def _check_header(values: dict, where: dict, close_line: int, broken: set = froz
                 why = new_test_fault(entry)
                 if why:
                     faults.append(f'line {where["new_tests"]}: `new_tests` entry {entry!r} {why}')
+    if 'measure_minutes' in values and not (_is_integer(values['measure_minutes']) and 1 <= values['measure_minutes'] <= 600):
+        bad('measure_minutes', 'a whole number of minutes from 1 to 600', '40')
+    for key in ('tests_may_change', 'measure_paths'):
+        if isinstance(values.get(key), list):
+            for entry in values[key]:
+                if isinstance(entry, str):
+                    why = _path_fault(entry, key, where[key], whole_repository=True)
+                    if why:
+                        faults.append(why)
     if 'tests_compile' in values and not (isinstance(values['tests_compile'], str) and values['tests_compile'].strip()
                                           and '\n' not in values['tests_compile'] and '`' not in values['tests_compile']):
         faults.append(f'line {where["tests_compile"]}: `tests_compile` is {values["tests_compile"]!r}, which is not a command on one line '
@@ -423,6 +446,12 @@ def _sections(lines: list[str], first: int):
             faults.append(f'line {number}: the section `## {title}` appears twice (first on line {found[title][1]}); keep one')
             continue
         found[title] = (text, number)
+    if 'Requirements' in found:   # `## Requirements` is accepted in place of `## Acceptance criteria` (one of the two)
+        if 'Acceptance criteria' in found:
+            faults.append(f'line {found["Requirements"][1]}: the card has both `## Acceptance criteria` (line {found["Acceptance criteria"][1]}) '
+                          'and `## Requirements`; keep one of the two')
+        else:
+            found = {('Acceptance criteria' if title == 'Requirements' else title): value for title, value in found.items()}
     for title in SECTIONS:
         if title not in found:
             faults.append(f'the body lacks the section `## {title}`; add a line `## {title}` and its text')
@@ -462,6 +491,8 @@ def _criteria(lines: list[str], first: int, heading_line: int):
             items[-1].text += '\n' + line
     for item in items:
         item.text = item.text.strip()
+    for item, line in zip(items, numbers_at):
+        faults += _kind_of(item, line)
     if not items:
         faults.append(f'line {heading_line}: `## Acceptance criteria` has no numbered item; write the criteria as '
                       'lines that start with `1.`, `2.`, `3.`')
@@ -470,6 +501,40 @@ def _criteria(lines: list[str], first: int, heading_line: int):
             faults.append(f'line {line}: the criterion is numbered {item.number} but should be {index}; the numbers run 1, 2, 3, ... in order')
             break
     return items, faults
+
+
+def _kind_of(item: Criterion, line: int) -> list[str]:
+    """Reads the kind tag at the start of the item and, for `[measured]`, its lines `command:`, `n:` and `band:`; the faults name the item."""
+    tag = re.match(r'^\[(\w+)\][ \t]*', item.text)
+    if not tag or tag.group(1) not in KINDS:
+        return []
+    item.kind = tag.group(1)
+    if item.kind != 'measured':
+        return []
+    found: dict = {}
+    for text in item.text.split('\n')[1:]:
+        key = re.match(r'^[ \t]*(command|n|band):[ \t]*(.*?)[ \t]*$', text)
+        if key and key.group(1) not in found:
+            found[key.group(1)] = key.group(2)
+    where = f'line {line}: requirement {item.number} is `[measured]` but'
+    faults: list[str] = []
+    command = re.fullmatch(r'`([^`]+)`', found.get('command', ''))
+    if command:
+        item.command = command.group(1).strip()
+    else:
+        faults.append(f'{where} has no line `command: `...`` (the command between backticks); write it like `   command: `sh measure.sh witch``')
+    if re.fullmatch(r'\d+', found.get('n', '')) and int(found['n']) >= 1:
+        item.n = int(found['n'])
+    else:
+        faults.append(f'{where} has no line `n: <whole number of 1 or more>` (got {found["n"]!r}); write it like `   n: 200`' if 'n' in found
+                      else f'{where} has no line `n: <whole number of 1 or more>`; write it like `   n: 200`')
+    band = BAND.match(found.get('band', ''))
+    if band and float(band.group(1)) <= float(band.group(2)):
+        item.band = (float(band.group(1)), float(band.group(2)))
+    else:
+        why = f' (got {found["band"]!r})' if 'band' in found else ''
+        faults.append(f'{where} has no line `band: <low>..<high>` with numbers and low not above high{why}; write it like `   band: 40..65`')
+    return faults
 
 
 def parse(text: str, path: str | None = None) -> Task:
@@ -513,7 +578,10 @@ def parse(text: str, path: str | None = None) -> Task:
                 exclusive=values.get('exclusive', []), measure=values.get('measure'), seeds_work=values.get('seeds_work'),
                 seeds_held_out=values.get('seeds_held_out'), body='\n'.join(body_lines),
                 sections={name: found[0] for name, found in sections.items()}, criteria=criteria, lines=where, path=path,
-                new_tests=values.get('new_tests'), tests_compile=values.get('tests_compile'))
+                new_tests=values.get('new_tests'), tests_compile=values.get('tests_compile'),
+                tests_may_change=values.get('tests_may_change', []), measure_paths=values.get('measure_paths', []),
+                measure_minutes=values.get('measure_minutes', MEASURE_MINUTES),
+                seal=values.get('seal'))
     return task
 
 

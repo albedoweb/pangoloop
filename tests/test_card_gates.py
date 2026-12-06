@@ -157,7 +157,7 @@ def gate_scene(gate):
     s.submit(tq.plain_task('zz'))
     s.ok('hold', 'zz')
     for name in EXPECTED[gate]:
-        s.submit(tq.plain_task(name, depends='[zz]'))
+        s.submit(tq.plain_task(name, scope=[f'src/{name}/', 'src/zz/']))   # its write scope meets zz's: it is read, then blocked until zz is merged
     wanted = EXPECTED[gate]
     f.states = s.until(lambda t: all(t[name]['state'] == word for name, word in wanted.items()), 'every reading is over', seconds=420)
     f.status_text = s.ok('status').stdout

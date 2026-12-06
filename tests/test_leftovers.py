@@ -232,8 +232,9 @@ class Run(Sleepers):
             except (ProcessLookupError, PermissionError):
                 pass
 
-    def test_report_is_the_default_the_result_and_the_output_say_it_and_cleanup_names_the_command(self):
+    def test_report_says_it_in_the_result_and_the_output_and_cleanup_names_the_command(self):
         s = self.scene(trees='slot')
+        self.env = dict(self.env, PANGOLOOP_LEFTOVERS='report')   # the default is "end" (tests/test_leftovers_end.py)
         code, output = s.run('r1', env=self.env)
         self.assertEqual(code, 0, output)
         said = [line for line in output.splitlines() if line.startswith('leftovers:')]
@@ -271,6 +272,7 @@ class Run(Sleepers):
 
     def test_the_run_that_takes_the_slot_next_says_what_an_earlier_one_left_in_its_tree_and_end_ends_it(self):
         s = self.scene(trees='slot')
+        self.env = dict(self.env, PANGOLOOP_LEFTOVERS='report')
         code, output = s.run('r1', env=self.env)
         self.assertEqual(code, 0, output)
         first = s.result('r1')['leftovers']

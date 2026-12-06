@@ -144,7 +144,8 @@ def leftover_lines(folder: str, state: dict, end: bool) -> list[str]:
             helpers = left.helper_patterns(config.load(check_engine=False))
         except SystemExit:
             helpers = []   # a configuration that does not load names no helpers
-        found = left.in_trees(left.trees_of_run(folder, state), exclude=left.recorded_pids(runs), helpers=helpers)
+        trees = left.trees_of_run(folder, state)
+        found = left.in_trees(trees, exclude=left.recorded_pids(runs), helpers=helpers, also=[folder])
     except Exception as error:   # noqa: BLE001
         return [f"the processes in this run's trees could not be listed: {type(error).__name__}: {error}"]
     lines: list[str] = []
@@ -153,6 +154,15 @@ def leftover_lines(folder: str, state: dict, end: bool) -> list[str]:
     if end and found:
         ended, alone = left.end(list(found))
         lines += [f'ended {label}' for label in ended] + [f'left alone {line}' for line in alone]
+        try:   # what is still alive after the end, said at once (a process that ignored SIGKILL, or one a moment too young to list before)
+            found = left.in_trees(trees, exclude=left.recorded_pids(runs), helpers=helpers, also=[folder])
+        except Exception:   # noqa: BLE001
+            found = left.Found()
+        if found.error:
+            return lines + [f"the processes in this run's trees {found.error}"]
+        if found:
+            lines.append('still alive: ' + left.sentence(found) + f'; `pangoloop cleanup {name} --leftovers` ends them again')
+            found.terminal, found.helpers = [], []
     elif found:
         lines.append(left.sentence(found) + f'; end them with `pangoloop cleanup {name} --leftovers`')
         found.terminal, found.helpers = [], []   # said below
@@ -231,8 +241,16 @@ def stop(folder: str, wait: float = 30.0) -> Report:
             _wait_gone(pid, started, 10)
     if resume.process_alive(pid, started):
         return 1, lines, [f'pangoloop: process {pid} could not be stopped']
-    code, more, errors = cleanup(folder)
+    code, more, errors = cleanup(folder, leftovers=_leftovers_end())   # `[limits] leftovers = "end"`: the processes the run left are ended now, and what is still alive is said
     return (0 if code == 0 else code), lines + more + ['the run is stopped'], errors
+
+
+def _leftovers_end() -> bool:
+    """True when the configuration says `[limits] leftovers = "end"` (a configuration that does not load says "end" too: it is the default)."""
+    try:
+        return config.load(check_engine=False).leftovers == 'end'
+    except SystemExit:
+        return True
 
 
 def _signal(pid: int, sign: int) -> None:

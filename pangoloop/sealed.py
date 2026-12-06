@@ -41,6 +41,8 @@ KEY_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]*')
 RUNS_IN_KEY = 'runs'            # a key's folder for moved run folders; never copied into the work
 REPLACED_IN_KEY = 'replaced'    # a key's folder for the files a `put --replace` took out, one folder for each time; never copied into the work
 KEPT_IN_KEY = (RUNS_IN_KEY, REPLACED_IN_KEY)
+FAILED_FOLDER = 'failed-seals'  # the store's folder for the run folders of seals that did not seal: `<task>-r<revision>-<UTC time>/`, mode 000 when idle
+KEEP_FAILED = 5                 # how many of them are kept for each task
 DEFAULT_TAIL = 200
 COMMAND_PID_FILE = 'command.pid'   # written by the child itself before it executes anything
 YOUNG_SECONDS = 60              # a work folder without an owner file this young may be one that is being made
@@ -115,6 +117,8 @@ def store_folder(root: str | None = None) -> str:
 
 
 def check_key(key: str) -> str:
+    if key == FAILED_FOLDER:
+        raise Refused(f'{FAILED_FOLDER!r} is the store\'s folder for the run folders of seals that did not seal; choose another key')
     if not KEY_PATTERN.fullmatch(key) or key.endswith('.json'):
         raise Refused(f'a key is one word of letters, digits, dots and dashes, starting with a letter or digit, '
                       f'and not ending in .json; {key!r} is not one')
@@ -193,7 +197,7 @@ def close_idle_keys(store: str) -> int:
         return 0
     for name in names:
         folder = os.path.join(store, name)
-        if name.startswith('.') or not os.path.isdir(folder) or key_state(store, name) != 'open':
+        if name.startswith('.') or name == FAILED_FOLDER or not os.path.isdir(folder) or key_state(store, name) != 'open':
             continue
         fd = os.open(os.path.join(store, '.lock', name + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -474,6 +478,41 @@ def _free_stamp(target: str, stamp: str) -> str:
     return chosen
 
 
+def keep_failed_seal(run_folder: str, task: str, revision) -> str:
+    """Moves the run folder of a seal that did not seal into the store, under `failed-seals/<task>-r<revision>-<UTC time>/`, where a worker
+    cannot read it (the folder is closed, mode 000, whenever no command of ours holds it), and keeps the last KEEP_FAILED of the task. Returns the
+    path relative to the store."""
+    store = store_folder()
+    close_idle_keys(store)
+    target = os.path.join(store, FAILED_FOLDER)
+    os.makedirs(target, exist_ok=True)
+    prefix = f'{task}-r{revision}-'
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    with locked(store, FAILED_FOLDER):
+        taken = [entry for entry in os.listdir(target) if entry == prefix + stamp or entry.startswith(f'{prefix}{stamp}-')]
+        number = 1 + max([int(entry.rsplit('-', 1)[1]) if entry != prefix + stamp else 1 for entry in taken] or [0])   # later than any of the second
+        name = prefix + stamp if number == 1 else f'{prefix}{stamp}-{number}'
+        shutil.move(run_folder, os.path.join(target, name))
+        mine = re.compile(re.escape(task) + r'-r(\d+)-(\d{8}T\d{6}Z)(?:-(\d+))?')
+        found = []
+        for entry in os.listdir(target):
+            match = mine.fullmatch(entry)
+            if match:
+                found.append((match.group(2), int(match.group(3) or 1), entry))
+        for _, _, entry in sorted(found)[:-KEEP_FAILED]:
+            rmtree_force(os.path.join(target, entry))
+    return f'{FAILED_FOLDER}/{name}'
+
+
+def failed_seals() -> list[str]:
+    """The names under `failed-seals/` (oldest first within a task name); none when the store or the folder is not there."""
+    store = existing_store()
+    if store is None or not os.path.isdir(os.path.join(store, FAILED_FOLDER)):
+        return []
+    with locked(store, FAILED_FOLDER) as folder:
+        return sorted(os.listdir(folder))
+
+
 def key_files(store: str, key: str) -> list[str]:
     """The names of a key's files as sealed (relative paths, sorted; the moved run folders are not files of the key). Opens the key
     under its lock for the moment it takes to list it; a key that is gone has none."""
@@ -491,7 +530,7 @@ def listing(names: bool = False) -> list[dict]:
         return []
     close_idle_keys(store)
     found = {name[:-5] for name in os.listdir(store) if name.endswith('.json') and not name.startswith('.')}
-    found |= {name for name in os.listdir(store) if not name.startswith('.') and os.path.isdir(os.path.join(store, name))}
+    found |= {name for name in os.listdir(store) if not name.startswith('.') and name != FAILED_FOLDER and os.path.isdir(os.path.join(store, name))}
     items = [dict(read_manifest(store, key), key=key, state=key_state(store, key)) for key in sorted(found)]
     if names:
         for item in items:
@@ -1238,6 +1277,9 @@ subcommands:
         the names of each key's files, as sealed: relative paths, which may differ from the paths the hidden command printed when
         it copies or renames files; --json always has them in `names`. Contents are never shown. Each key is opened for the
         moment it takes to list it
+  failed
+        the run folders of seals that did not seal, `failed-seals/<task>-r<revision>-<UTC time>`, kept in the store (the last 5 of a
+        task; they hold the hidden tests' text, so they are closed like a key). The owner opens one by hand: `chmod -R u+rwX <path>`
   drop <key> [<relative path>] --reason <text> [--allow-empty]
         remove the key, or one file of it, and record the reason in the manifest. A file name that is not in the key is refused
         with the names the key holds. The last file of a key is refused (the hidden command would then run on nothing) unless
@@ -1346,6 +1388,15 @@ def _dispatch(sub: str, rest: list[str], command: list[str]) -> int:
                 print(f"    dropped {entry.get('when')}: {entry.get('reason')}" + (f" ({entry['path']})" if 'path' in entry else ''))
         if not keys and not args.json:
             print('no keys in the store')
+        return 0
+    if sub == 'failed':
+        parser = _parser('failed')
+        parser.parse_args(rest)
+        found = failed_seals()
+        for entry in found:
+            print(f'{FAILED_FOLDER}/{entry}')
+        if not found:
+            print('no run folder of a failed seal in the store')
         return 0
     if sub == 'drop':
         parser = _parser('drop')

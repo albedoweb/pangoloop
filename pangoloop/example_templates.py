@@ -26,6 +26,9 @@ line; a place that needs a setting the project has not made is refused with a se
   tests_compile_verify  the VERIFY text for the node that writes tests: the command in backticks, or, with [tasks]
                         tests_compile_on_base = "may-fail", the command and what a failure on the base may be
   tests_compile_stop    the STOP WHEN text for it: the tests compile, or may fail to compile on the base for what the task adds
+  compile_note_writer   empty, except with tests_compile_on_base = "may-fail" (and a compile command): a sentence for the writer of the tests that
+                        a test using a name the task adds may fail to compile on the base and that this is its proof
+  compile_note_reader   the same for the reader: such a compile failure is not a finding
   tests_compile_on_base the command in backticks for an acceptance node that runs it on the base with the tests in place; with
                         "may-fail" it is `~cmd`: its exit code and the last 40 lines are kept and shown to the review node after it
   base_failure_reason   [tasks] base_failure_reason, `ask` (the default) or `required`: how `pangoloop task base-reason` treats a seal with no
@@ -192,7 +195,7 @@ All nodes work in the same folder, the repository folder.
   Write one test for each numbered criterion and none for behaviour the criteria do not state; when a criterion is silent on a case, do not pin it.
   Build each test's data from the words of its criterion, and read structured output with the language's parser, never by cutting strings.
   Before writing, read one existing test of the same area of the project and write the hidden test in the same way: the same test runner, helpers, fixtures and stand-ins (a project often tests against a small stand-in of its environment that has only some of the real one's functions); use nothing the existing tests do not use.
-  A name that the task is to add (a function, an export, a file, a command) does not exist on the base. Reach it in a way that lets the test FAIL AT AN ASSERTION there, not stop when the file loads: import or look it up inside the test, or assert first that it exists. A file that cannot load on the base proves nothing and the proof will refuse it.
+  A name that the task is to add (a function, an export, a file, a command) does not exist on the base. Reach it in a way that lets the test FAIL AT AN ASSERTION there, not stop when the file loads: import or look it up inside the test, or assert first that it exists. A file that cannot load on the base proves nothing and the proof will refuse it.{{task.compile_note_writer}}
   Test behaviour, never wording, layout or the spelling of identifiers. Write NEW files only. The code does not exist yet: rely on what exists now or what the task statement names exactly.
   Write one file for the task, unless the criteria fall into groups that need different set-up. Each file states at its top, in a comment, the numbers of the criteria it checks, in the form `criteria: 1, 2, 3`. No criterion is checked in two files.
   A criterion that the project's own checks already decide (for example that the whole suite passes), or that needs a comparison with the base or a tool the tests do not have, gets no hidden test. Do not ask whether to write one. List each such criterion at the end of your answer, one line each, in this form, with the reason:
@@ -236,7 +239,7 @@ All nodes work in the same folder, the repository folder.
   `TEST: <file> :: <test name> -> criterion <n>: "<the words of that criterion that demand this assertion>"`
   A test that no criterion demands gets the form `TEST: <file> :: <test name> -> no criterion: <what it asserts>`.
   Each of these is a finding: a test with an assertion that no criterion asks for; a test that contradicts a test that is already in the repository, in a file outside the task's write scope; a test that fails on the base for a reason other than the missing work (a wrong import, a wrong path, a wrong name); two files that check the same criterion; a criterion with no test that the writer has not listed as `NOT TESTED`; a test whose data contradicts its criterion; a test that reads the result in a way the task statement does not fix.
-  One finding more, written as FAIL with the line: a test that uses something of the environment that no existing test of the project uses, or that reaches a name the task adds in a way that stops the file on the base.
+  One finding more, written as FAIL with the line: a test that uses something of the environment that no existing test of the project uses, or that reaches a name the task adds in a way that stops the file on the base.{{task.compile_note_reader}}
   Check two more things for each test, and write each failure as a finding that quotes the sentence of the criterion and the lines of the test. First: the data the test builds satisfies every condition the criterion names (counts, what is present and what is absent, order, the words "no", "only", "last", "of N"); a test whose data contradicts its criterion is a finding. Second: the test reads the result in a way that depends on nothing the task statement does not fix (a hand-made split of structured output, an assumed order of keys, an assumed whitespace); if it does, say which line, and what the task statement does fix.
   To find a contradiction, look in the tests the project's checks run, and in the test folders of the task's write scope, for a test of the same behaviour, and name the test you found. The checks are:
   {{task.checks}}

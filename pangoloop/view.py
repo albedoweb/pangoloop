@@ -2952,6 +2952,7 @@ function qTaskStagesHTML(t){
 }
 function qTaskWaitsHTML(t){
   let h = '';
+  if (t.seal_base) h += `<p class="dim">sealed on ${qEsc(String(t.seal_base).slice(0, 10))}</p>`;
   if (t.stop && t.stop.length) h += `<h2>Why it stopped</h2><div class="qstop">${t.stop.map(s => `<p>${qCode(s)}</p>`).join('')}</div>`;
   const reasons = t.waits_for || [], first = reasons.slice(0, 3), rest = reasons.slice(3);
   const behind = qChains().behind[t.id] || [];

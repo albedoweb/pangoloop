@@ -16,8 +16,12 @@ DIRECTORY and ends them on request.
   - `end(items)`: ends the listed processes that are PROVABLY the same (pid and start time as listed, read again at the kill): SIGTERM to
     the process alone (its group may be the gateway's), a bounded wait, then SIGKILL.
 
-The limit, said in SETUP: a process is found by its current directory, so a command that changed directory, or a daemon that works
-elsewhere, is not seen."""
+A process is also a leftover when its COMMAND LINE names a path inside one of the trees or the run's own folder (`also`), whatever its
+current directory is: a measurement started from another folder with the tree's path in its arguments is found. One `ps` listing serves
+the whole look.
+
+The limit, said in SETUP: a process that neither works in a tree nor names a path of the run in its command line (a daemon that changed
+directory and was started with relative names) is not seen."""
 import os
 import re
 import signal
@@ -28,7 +32,7 @@ import time
 from pangoloop import children
 
 MODES = ('report', 'end', 'wait')
-DEFAULT_MODE = 'report'
+DEFAULT_MODE = 'end'
 COMMAND_CUT = 200       # what a fact keeps of a command
 SENTENCE_CUT = 80       # what a sentence says of a command
 NAMED_MAX = 8           # processes a sentence names; the rest is "and M more"
@@ -97,6 +101,29 @@ def _cwds(user: int) -> dict[int, str]:
     return _cwds_lsof(user)
 
 
+def _commands(user: int) -> dict[int, str]:
+    """pid -> full command line of every process of the user, from ONE `ps` call (empty when the call fails: the directory look still stands)."""
+    try:
+        done = subprocess.run(['ps', '-ww', '-u', str(user), '-o', 'pid=,command='], capture_output=True, text=True, errors='replace',
+                              stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found: dict[int, str] = {}
+    for line in done.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            found[int(parts[0])] = parts[1]
+    return found
+
+
+def names_path(command: str, folders: list[str]) -> bool:
+    """True when the command line contains a path that is one of the folders or lies inside one (a longer name, `tree2` for `tree`, is not)."""
+    if not folders:
+        return False
+    wanted = '|'.join(re.escape(folder) for folder in folders)
+    return re.search(r'(?<![\w.\-/])(?:' + wanted + r')(?![\w.\-])', command) is not None
+
+
 def _ancestors() -> set[int]:
     found, pid = set(), os.getpid()
     for _ in range(64):
@@ -119,22 +146,33 @@ def helper_patterns(cfg) -> list[str]:
     return found + list(getattr(cfg, 'leftovers_helpers', []) or [])
 
 
-def in_trees(paths: list[str], exclude: set[int] | None = None, helpers: list[str] | None = None) -> Found:
-    """The leftovers in the given folders (see the module's text). A folder that does not exist gives nothing."""
+def snapshot() -> tuple[dict[int, str], dict[int, str]]:
+    """The one listing a look needs: (pid -> current directory, pid -> command line) of this user's processes. Raises like `_cwds`."""
+    return _cwds(os.getuid()), _commands(os.getuid())
+
+
+def in_trees(paths: list[str], exclude: set[int] | None = None, helpers: list[str] | None = None, also: list[str] | None = None,
+             listing: tuple | None = None) -> Found:
+    """The leftovers in the given folders (see the module's text): processes that work in one of them, or whose command line names a path in
+    one of them or in a folder of `also` (the run's own folder). A folder that does not exist gives nothing. `listing` is the result of
+    `snapshot()` when the caller looks at many runs with one listing."""
     result = Found()
     wanted = [re.compile(item) for item in helpers or []]
     folders = [_real(path) for path in paths if path and os.path.isdir(path)]
-    if not folders:
+    named = list(dict.fromkeys(folders + [_real(path) for path in also or [] if path and os.path.isdir(path)]
+                               + [os.path.abspath(path) for path in list(paths) + list(also or []) if path and os.path.isdir(path)]))
+    if not named:
         return result
     try:
-        cwds = _cwds(os.getuid())
+        cwds, argvs = listing if listing is not None else snapshot()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         result.error = ('could not be listed: the listing tool (lsof) is missing' if isinstance(error, FileNotFoundError)
                         else f'could not be listed: {error}')
         return result
     skip = _ancestors() | set(exclude or ())
-    for pid, cwd in sorted(cwds.items()):
-        if pid in skip or not _inside(_real(cwd), folders):
+    for pid in sorted(set(cwds) | set(argvs)):
+        cwd = cwds.get(pid, '')
+        if pid in skip or not ((cwd and _inside(_real(cwd), folders)) or names_path(argvs.get(pid, ''), named)):
             continue
         started = children.start_time(pid)
         if not started:   # gone since the listing
