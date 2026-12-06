@@ -248,14 +248,14 @@ class Slots(Scene):
         found = {}
         thread = threading.Thread(target=lambda: found.update(done=self.run_in('sleep 0.2')))
         thread.start()
-        time.sleep(0.8)
+        time.sleep(3.0)   # well above what the stand-in runtime itself takes on a slow runner
         self.assertEqual(calls(self.state), [], 'the command started before the slot was free')
         fcntl.flock(descriptor, fcntl.LOCK_UN)
         thread.join(30)
         code, _, seconds, record = found['done']
         self.assertEqual(code, 0)
-        self.assertGreaterEqual(record['waited_seconds'], 0.7)
-        self.assertLess(record['wall_seconds'], record['waited_seconds'], 'the wait is counted in the time of the command')
+        self.assertGreaterEqual(record['waited_seconds'], 2.9)
+        self.assertLess(record['wall_seconds'], 2.5, 'the wait is counted in the time of the command')
         self.assertLessEqual(seconds, 2)
 
     def test_two_slots_do_not_wait_when_one_is_held(self):
@@ -395,19 +395,19 @@ class Engine(unittest.TestCase):
         descriptor = os.open(os.path.join(folder, 'slot-0.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         self.addCleanup(os.close, descriptor)
-        timer = threading.Timer(2.5, lambda: fcntl.flock(descriptor, fcntl.LOCK_UN))
+        timer = threading.Timer(6.0, lambda: fcntl.flock(descriptor, fcntl.LOCK_UN))   # well above the run's own seconds on a slow runner
         timer.start()
         self.addCleanup(timer.cancel)
         done, name, result = self.run_checks()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         [box] = result['containers']
-        self.assertGreaterEqual(box['waited_seconds'], 1.5)
+        self.assertGreaterEqual(box['waited_seconds'], 4.5)
         run_folder = os.path.join(self.folder, '.pangoloop', 'runs', name)
         segments = [item for item in h.read_json(os.path.join(run_folder, 'state.json'))['segments']]
-        self.assertGreaterEqual(sum(item.get('added_wait_seconds', 0) for item in segments), 1.5)
+        self.assertGreaterEqual(sum(item.get('added_wait_seconds', 0) for item in segments), 4.5)
         self.assertLess(result['limits']['run_seconds_used'], box['waited_seconds'], 'the wait is not in run_seconds')
         shown = json.loads(h.pangoloop('report', name, '--json', cwd=self.folder, env=self.env).stdout)
-        self.assertGreaterEqual(shown['timing']['waited']['added'], 1.5)
+        self.assertGreaterEqual(shown['timing']['waited']['added'], 4.5)
 
     def test_without_the_table_the_same_run_calls_no_runtime(self):
         with open(os.path.join(self.folder, 'pangoloop.toml'), 'a') as handle:
