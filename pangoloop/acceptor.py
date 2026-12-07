@@ -96,7 +96,7 @@ def observe(name: str, argv: list[str], tools: list[str], minutes: int, environ:
     (pangoloop/containers.py), as a shell line; the observation then has the container's record as `container`."""
     log = environ.get('PANGOLOOP_OBSERVATIONS')
     if not log:
-        return 2, ['pangoloop task observe: PANGOLOOP_OBSERVATIONS is not set; an observation is made only by the acceptor of a run, which the engine starts']
+        return 2, ['pangoloop task observe: PANGOLOOP_OBSERVATIONS is not set; an observation is made only by the acceptor of a run, which the engine starts. If you are the acceptor, this `pangoloop` is not the engine\'s launcher for your session: call the launcher by the full path named in your instructions']
     if not ID.fullmatch(name):
         return 2, [f'pangoloop task observe: the id {name!r} must be letters, digits, dots, dashes and underscores (at most 40), such as `1a`']
     if not argv:
@@ -170,19 +170,23 @@ def item_block(items) -> str:
     return '\n'.join(f'Requirement {item.number} ({item.kind}): ' + item_text(item) for item in items)
 
 
-def tools_text(tools: list[str], minutes: int) -> str:
-    return ('You may run a command only through `pangoloop task observe <id> -- <command...>`, and only a command that starts with one of these '
+def tools_text(tools: list[str], minutes: int, launcher: str | None = None) -> str:
+    text = ('You may run a command only through `pangoloop task observe <id> -- <command...>`, and only a command that starts with one of these '
             f'prefixes: ' + '; '.join(f'`{tool}`' for tool in tools) + f'. The id is yours: letters, digits, dots, dashes, at most 40, never used twice (for '
             f'example `2a`). The command runs in your current folder, with no shell (the words after `--` are the program and its arguments), '
             f'for at most {minutes} minutes; the engine keeps its exit code and the last {TAIL_LINES} lines of its output, and prints the output. '
             'Anything you read or run in another way is not an observation and the engine will not accept it.')
+    if launcher:   # the bare name `pangoloop` may find another installation first on the PATH of the terminal: the launcher always records
+        text += (f' If `pangoloop` answers that PANGOLOOP_OBSERVATIONS is not set, another `pangoloop` came first on your PATH: write the same '
+                 f'line with the engine\'s own launcher, `{launcher} task observe <id> -- <command...>`, which is the same command and records the observation.')
+    return text
 
 
-def scenario_prompt(items, tools: list[str], minutes: int, scratch: str, refusal: str = '') -> str:
+def scenario_prompt(items, tools: list[str], minutes: int, scratch: str, refusal: str = '', launcher: str | None = None) -> str:
     text = ('You are the independent acceptor of a change to a product. You have not seen the work and you do not review code. '
             'You decide, by looking at the running product, whether each requirement below is met.\n\n'
             'In this step do not read the tests and do not read the diff of the change; work from the requirements and from the product '
-            'as you find it.\n\nThe requirements:\n' + item_block(items) + '\n\n' + tools_text(tools, minutes) + '\n\n'
+            'as you find it.\n\nThe requirements:\n' + item_block(items) + '\n\n' + tools_text(tools, minutes, launcher) + '\n\n'
             f'Your task now is only to write the scenario: the file {scratch}/scenario.md. For each requirement write a section '
             'that starts with the heading `## Requirement <n>` (n is its number), then the steps, the exact `pangoloop task observe` commands '
             'you will run, and what a result must show for the requirement to count as met. Run nothing yet. '
@@ -216,9 +220,9 @@ def scenario_section(text: str, number: int) -> str | None:
     return None
 
 
-def run_prompt(items, scenario: str, tools: list[str], minutes: int, scratch: str, diff: str, refusal: str = '') -> str:
+def run_prompt(items, scenario: str, tools: list[str], minutes: int, scratch: str, diff: str, refusal: str = '', launcher: str | None = None) -> str:
     text = ('You are the independent acceptor of a change to a product. You have not seen the work. You decide, by looking at the running '
-            'product, whether each requirement below is met.\n\nThe requirements:\n' + item_block(items) + '\n\n' + tools_text(tools, minutes)
+            'product, whether each requirement below is met.\n\nThe requirements:\n' + item_block(items) + '\n\n' + tools_text(tools, minutes, launcher)
             + f'\n\nYour scenario, which you wrote earlier:\n<<<SCENARIO\n{scenario.strip()}\nSCENARIO>>>\n\n'
             f'The change is in the file {diff} (the output of `git diff` against the base), so that you can find where to look; a verdict is '
             'never decided by reading it. Run your scenario, only through `pangoloop task observe`. If a step cannot be done, say `cannot check` '

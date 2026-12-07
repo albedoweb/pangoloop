@@ -45,7 +45,7 @@ the command with a message and exit status 2, before anything runs.
                                 # writes = "open" | "confined", sealed_run
 
     [container]                 # December 6, 2026 (pangoloop/containers.py): the project's own commands in a container with limits: image (required),
-                                # runtime, memory, cpus, pids, network, volumes (named), workdir, outputs, applies, max_containers
+                                # runtime, memory, cpus, pids, network, volumes (named), workdir, outputs, applies, max_containers, tree
     [hooks]                     # on_event: a shell command called with each queue event as JSON on stdin; timeout_seconds (1..600, default 60)
 
     [env]                       # variables added to every worker and command (December 3, 2026); the values may hold
@@ -98,7 +98,7 @@ LIMITS = {
 TOP_LEVEL = ('runner', 'routes', 'readers', 'limits', 'prices', 'paths', 'view', 'env', 'tasks', 'queue', 'engine', 'isolation', 'hooks', 'container')
 HOOKS_DEFAULTS = {'on_event': None, 'timeout_seconds': 60}   # `[hooks]`: a command the queue's dispatcher calls for each event it appends
 # `[container]` (December 6, 2026, pangoloop/containers.py): the project's own commands run in a container with limits
-CONTAINER_KEYS = ('runtime', 'image', 'memory', 'cpus', 'pids', 'network', 'volumes', 'workdir', 'outputs', 'applies', 'max_containers')
+CONTAINER_KEYS = ('runtime', 'image', 'memory', 'cpus', 'pids', 'network', 'volumes', 'workdir', 'outputs', 'applies', 'max_containers', 'tree')
 CONTAINER_APPLIES = ('checks', 'tests_compile', 'measure', 'observe')   # the project commands that may run in the container
 CONTAINER_NETWORKS = ('bridge', 'none')
 ENGINE_CHECK = True   # False: `load` does not compare `[engine] minimum` with the running engine (`--help`, and `doctor`, which does it as a check of its own)
@@ -779,7 +779,7 @@ def parse_container(table, path: str | None) -> dict:
         raise SystemExit(f'{where}[container] must be a table with the keys {list(CONTAINER_KEYS)}'
                          + (nested_hints('container', set(CONTAINER_KEYS), table) if isinstance(table, dict) else ''))
     found = {'runtime': 'docker', 'image': None, 'memory': None, 'cpus': None, 'pids': None, 'network': 'bridge', 'volumes': [],
-             'workdir': '/work', 'outputs': [], 'applies': list(CONTAINER_APPLIES), 'max_containers': 1}
+             'workdir': '/work', 'outputs': [], 'applies': list(CONTAINER_APPLIES), 'max_containers': 1, 'tree': 'mount'}
 
     def text(name: str) -> str:
         value = table[name]
@@ -843,9 +843,13 @@ def parse_container(table, path: str | None) -> dict:
     if 'applies' in table:
         value = texts('applies')
         bad = [item for item in value if item not in CONTAINER_APPLIES]
-        if bad or not value:
-            raise SystemExit(f'{where}container.applies must be a non-empty list of {", ".join(CONTAINER_APPLIES)}; not known: {bad or value!r}')
+        if bad:
+            raise SystemExit(f'{where}container.applies must be a list of {", ".join(CONTAINER_APPLIES)} (empty: no stage runs in a container); not known: {bad!r}')
         found['applies'] = value
+    if 'tree' in table:
+        if table['tree'] not in ('mount', 'copy'):
+            raise SystemExit(f'{where}container.tree must be "mount" (the run\'s tree is bind-mounted) or "copy" (a copy owned by the image\'s user), got {table["tree"]!r}')
+        found['tree'] = table['tree']
     return found
 
 

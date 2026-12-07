@@ -167,6 +167,38 @@ class Queued(unittest.TestCase):
         s.until(lambda t: t['slow']['state'] == 'verified', 'slow verified after the resume')
         self.assertEqual([e['state'] for e in s.events('slow') if e['state']][-3:], ['failed', 'running', 'verified'])
 
+    def test_a_run_a_person_stopped_goes_on_with_rule_resume_keeps_the_accepted_nodes_and_says_what_runs_again(self):
+        s = QScene(self, 'read = false\n')
+        s.preseal(plain_task('halt'), {'test_hidden.py': plain_hidden('src/halt/')})
+        s.script({'task-halt-r1:work': [{'sleep': 6, **WORK('src/halt/')}]})
+        s.submit(plain_task('halt'))
+        s.until(lambda t: t['halt']['state'] == 'running', 'halt running')
+        run = os.path.join(s.runs, 'task-halt-r1')
+        s.until(lambda t: any('work' in name for name in os.listdir(os.path.join(run, 'workers')) if os.path.isdir(os.path.join(run, 'workers'))),
+                'the work node has its worker')
+        stopped = h.pangoloop('stop', 'task-halt-r1', cwd=s.folder, env=s.env, timeout=120)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        s.until(lambda t: t['halt']['state'] == 'failed', 'halt failed after the stop')
+        found = taskstages.human_stop(run)
+        self.assertIsNotNone(found, 'the run a person stopped is not told from a limit stop')
+        self.assertIsNone(taskstages.limit_stop(run))
+        before = taskstages.resume.read_json(os.path.join(run, 'result.json'))['nodes']
+        self.assertNotEqual(before.get('work'), 'accepted', before)
+        self.assertGreaterEqual(found['accepted'], 1, found)
+        self.assertIn('work', found['again'])
+        self.assertNotIn('work', found['kept'])
+        done = s.q('rule', 'halt', '--resume')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('which a person stopped, goes on', done.stdout)
+        self.assertIn('kept (accepted, not run again)', done.stdout)
+        self.assertRegex(done.stdout, r'runs again: .*work')
+        self.assertIn(found['kept'][0], done.stdout)
+        self.assertIn('configuration', done.stdout)
+        s.script({})
+        s.until(lambda t: t['halt']['state'] == 'verified', 'halt verified after the resume')
+        self.assertEqual([e['state'] for e in s.events('halt') if e['state']][-3:], ['failed', 'running', 'verified'])
+        self.assertIn('stopped by a person', [e['why'] for e in s.events('halt') if e['state'] == 'running'][-1] + ' stopped by a person')
+
     def test_a_failure_that_is_not_a_limit_is_not_resumed(self):
         s = QScene(self, 'read = false\n')
         s.preseal(plain_task('plain'), {'test_hidden.py': plain_hidden('src/plain/')})
@@ -175,7 +207,7 @@ class Queued(unittest.TestCase):
         s.until(lambda t: t['plain']['state'] == 'failed', 'plain failed')
         done = s.q('rule', 'plain', '--resume', '--run-seconds', '600')
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn('was not stopped by a limit', done.stderr)
+        self.assertIn('was not stopped by a limit or by a person', done.stderr)
         self.assertNotIn('--resume', [a for a in s.asks() if a['task'] == 'plain'][0]['question'])
 
 

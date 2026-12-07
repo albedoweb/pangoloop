@@ -92,7 +92,8 @@ class Validation(unittest.TestCase):
                          ('docker', 'bridge', '/work', 1, ['checks', 'tests_compile', 'measure', 'observe']))
         full = {'runtime': '/usr/local/bin/docker', 'image': 'x:1', 'memory': '6g', 'cpus': 4, 'pids': 2048, 'network': 'none',
                 'volumes': ['cargo-registry:/usr/local/cargo/registry', 'cache:/work/target:ro'], 'workdir': '/src',
-                'outputs': ['web/test-results/', 'report.txt'], 'applies': ['checks', 'measure'], 'max_containers': 2}
+                'outputs': ['web/test-results/', 'report.txt'], 'applies': ['checks', 'measure'], 'max_containers': 2, 'tree': 'copy'}
+        self.assertEqual(found['tree'], 'mount')
         self.assertEqual(config.parse_container(full, None), full)
 
     def test_every_wrong_value_is_refused_with_a_sentence(self):
@@ -109,7 +110,8 @@ class Validation(unittest.TestCase):
                  ({'image': 'x', 'volumes': ['~/cache:/work/cache']}, 'is not a named volume'),
                  ({'image': 'x', 'volumes': ['cache']}, 'is not a named volume'),
                  ({'image': 'x', 'outputs': ['../x']}, 'container.outputs'), ({'image': 'x', 'outputs': ['/abs']}, 'container.outputs'),
-                 ({'image': 'x', 'applies': ['checks', 'deploy']}, 'not known: [\'deploy\']'), ({'image': 'x', 'applies': []}, 'container.applies must be a non-empty list')]
+                 ({'image': 'x', 'applies': ['checks', 'deploy']}, 'not known: [\'deploy\']'),
+                 ({'image': 'x', 'applies': 'checks'}, 'container.applies must be a list of non-empty texts'), ({'image': 'x', 'tree': 'bind'}, 'container.tree must be "mount"'), ({'image': 'x', 'tree': True}, 'container.tree must be "mount"')]
         for table, sentence in cases:
             self.assertIn(sentence, self.refused(table), table)
 
@@ -171,7 +173,7 @@ class OneCommand(Scene):
 
     def test_the_tree_is_copied_in_and_the_outputs_come_back_and_a_missing_one_is_skipped(self):
         command = 'cat src/a.txt > seen.txt; mkdir -p web/test-results; echo shot > web/test-results/one.png; echo r > report.txt'
-        code, _, _, _ = self.run_in(command, outputs=['web/test-results/', 'report.txt', 'never/made/'])
+        code, _, _, _ = self.run_in(command, outputs=['web/test-results/', 'report.txt', 'never/made/'], tree='copy')
         self.assertEqual(code, 0)
         with open(os.path.join(self.tree, 'web', 'test-results', 'one.png')) as handle:
             self.assertEqual(handle.read(), 'shot\n')
@@ -180,8 +182,8 @@ class OneCommand(Scene):
         self.assertFalse(os.path.exists(os.path.join(self.tree, 'seen.txt')), 'a file that is not an output must stay in the container')
         self.assertFalse(os.path.exists(os.path.join(self.tree, 'never')))
         cp_in = [item for item in calls(self.state) if item[0] == 'cp'][0]
-        self.assertEqual(cp_in[1], self.tree + '/.')
-        self.assertTrue(cp_in[2].endswith(':/work'))
+        self.assertEqual(cp_in[1:3], ['-a', '-'])
+        self.assertTrue(cp_in[3].endswith(':/work'))
         self.assertEqual(containers_left(self.state), [])
 
     def test_outputs_come_back_also_when_the_command_fails(self):
@@ -272,6 +274,32 @@ class Slots(Scene):
         self.assertFalse(os.path.exists(marker))
 
 
+class EmptyApplies(Scene):
+    def test_an_empty_applies_is_accepted_and_nothing_goes_into_a_container(self):
+        settings = config.parse_container({'image': 'x:1', 'applies': []}, None)
+        self.assertEqual(settings['applies'], [])
+        cfg = config.Config()
+        cfg.container = settings_for(self.runtime, applies=[])
+        cfg.tasks = {'checks': ['sh check.sh'], 'tests_compile': 'cargo test --no-run'}
+        self.assertIsNone(containers.kind_of(cfg, 'sh check.sh'))
+        for kind in ('checks', 'tests_compile', 'measure', 'observe'):
+            self.assertIsNone(containers.maybe_run(cfg, kind, 'sh check.sh', self.tree, {}, 5, 'r'))
+        self.assertEqual(calls(self.state), [])
+
+    def test_the_doctor_says_so_in_one_line_and_does_not_ask_the_runtime(self):
+        cfg = config.Config()
+        cfg.container = settings_for(self.runtime, applies=[])
+        rows = containers.doctor_rows(cfg)
+        self.assertEqual([(row['state'], row['detail']) for row in rows], [('ok', '[container] applies is empty: no stage runs in a container')])
+        self.assertEqual(calls(self.state), [])
+
+    def test_the_file_with_an_empty_applies_loads(self):
+        home = support.temp_dir(self)
+        with open(os.path.join(home, 'pangoloop.toml'), 'w') as handle:
+            handle.write('[container]\nimage = "x:1"\napplies = []\n')
+        self.assertEqual(config.load({}, home).container['applies'], [])
+
+
 class Where(Scene):
     def cfg(self, **extra):
         cfg = config.Config()
@@ -334,6 +362,98 @@ class Where(Scene):
         self.assertEqual((code, calls(self.state)), (0, []))
 
 
+class TreeModes(Scene):
+    """`[container] tree`: `mount` (the default) binds the run's own tree, `copy` puts in a copy owned by the image's user."""
+
+    def git_tree(self):
+        """A git repository with a tracked file, an ignored one and an untracked one; (the folder, its path)."""
+        folder = os.path.join(support.temp_dir(self), 'repo')
+        os.makedirs(os.path.join(folder, 'reports'))
+        os.makedirs(os.path.join(folder, 'build'))
+        for name, text in (('a.txt', 'alpha\n'), ('.gitignore', 'build/\n'), ('reports/big.png', 'png\n'), ('build/out.o', 'obj\n')):
+            with open(os.path.join(folder, name), 'w') as handle:
+                handle.write(text)
+        h.git(folder, 'init', '-q', '-b', 'work')
+        h.git(folder, 'add', 'a.txt', '.gitignore', 'reports/big.png')
+        h.git(folder, 'commit', '-q', '-m', 'one')
+        with open(os.path.join(folder, 'new.txt'), 'w') as handle:
+            handle.write('untracked\n')
+        return folder
+
+    def test_the_default_is_a_bind_mount_what_the_command_writes_is_on_the_host_and_nothing_is_copied(self):
+        code, output, _, record = self.run_in('echo built > product.bin; mkdir -p shots; echo s > shots/one.png; cat src/a.txt', outputs=['shots/'])
+        self.assertEqual((code, output.strip()), (0, 'alpha'))
+        self.assertIn(f'{os.path.abspath(self.tree)}:/work', self.create_call())
+        self.assertEqual(self.create_call().count('-v'), 1, 'a plain checkout needs no second mount')
+        with open(os.path.join(self.tree, 'product.bin')) as handle:
+            self.assertEqual(handle.read(), 'built\n')
+        self.assertTrue(os.path.exists(os.path.join(self.tree, 'shots', 'one.png')))
+        self.assertNotIn('cp', [item[0] for item in calls(self.state)], 'a mounted tree is not copied, and outputs are on the host already')
+        self.assertEqual(record['tree'], 'mount')
+        self.assertEqual(containers_left(self.state), [])
+        self.assertTrue(os.path.exists(os.path.join(self.tree, 'src', 'a.txt')), 'removing the container must not remove the mounted tree')
+
+    def test_a_linked_worktree_gets_the_main_git_folder_read_only_at_its_own_path(self):
+        main = self.git_tree()
+        tree = os.path.join(support.temp_dir(self), 'wt')
+        h.git(main, 'worktree', 'add', '-q', '-b', 'side', tree)
+        self.tree = tree
+        code, _, _, _ = self.run_in('true')
+        self.assertEqual(code, 0)
+        common = os.path.realpath(os.path.join(main, '.git'))
+        argv = self.create_call()
+        mounts = [argv[index + 1] for index, item in enumerate(argv) if item == '-v']
+        self.assertEqual(mounts, [f'{os.path.abspath(tree)}:/work', f'{common}:{common}:ro'])
+
+    def test_tree_copy_is_owned_by_the_images_user_and_leaves_out_git_what_git_ignores_and_trees_exclude(self):
+        folder = self.git_tree()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, 'user'), 'w') as handle:
+            handle.write('1234:5678\n')
+        self.tree = folder
+        settings = settings_for(self.runtime, tree='copy')
+        code, output, _, record = containers.run(settings, 'find . -type f | sort; ls -a', folder, {}, 30, 'run-c', say=lambda line: None, exclude=['reports/'])
+        self.assertEqual(code, 0, output)
+        listed = output.split()
+        self.assertIn('./a.txt', listed)
+        self.assertIn('./new.txt', listed, 'an untracked file that git does not ignore is part of the tree the worker made')
+        self.assertIn('./.gitignore', listed)
+        for left_out in ('./build/out.o', './reports/big.png'):
+            self.assertNotIn(left_out, listed)
+        self.assertFalse([item for item in listed if item.startswith('./.git/')], 'the copy holds no .git')
+        self.assertNotIn('.git', listed)
+        self.assertEqual(record['tree'], 'copy')
+        self.assertNotIn('-v', self.create_call(), 'a copy mounts nothing')
+        self.assertTrue(os.path.exists(os.path.join(folder, 'a.txt')))
+
+    def test_tree_copy_gives_every_entry_the_user_of_the_image(self):
+        folder = self.git_tree()
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, 'user'), 'w') as handle:
+            handle.write('1234:5678\n')
+        seen = {}
+        original = containers.copy_in
+
+        def spy(runtime, settings, container, tree, exclude):
+            original(runtime, settings, container, tree, exclude)
+            with open(os.path.join(self.state, container, 'owners.json')) as handle:
+                seen.update(json.load(handle))
+        with mock.patch.object(containers, 'copy_in', spy):
+            code, _, _, _ = containers.run(settings_for(self.runtime, tree='copy'), 'true', folder, {}, 30, 'run-c', say=lambda line: None)
+        self.assertEqual(code, 0)
+        self.assertIn('a.txt', seen)
+        self.assertIn('.', seen)
+        self.assertEqual({tuple(value) for value in seen.values()}, {(1234, 5678)})
+
+    def test_tree_copy_is_an_error_naming_the_cause_when_the_images_user_cannot_be_read(self):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, 'user'), 'w') as handle:
+            handle.write('nonsense\n')
+        code, output, _, _ = self.run_in('true', tree='copy')
+        self.assertEqual(code, containers.FAILED)
+        self.assertIn('could not read the user of the image `toy-checks:1`', output)
+
+
 class Engine(unittest.TestCase):
     """The engine itself: an acceptance node, the measure command, `stop`, the sweep, the doctor."""
 
@@ -369,7 +489,7 @@ class Engine(unittest.TestCase):
         return done, name, h.read_json(os.path.join(runs, name, 'result.json'))
 
     def test_a_check_of_an_acceptance_node_runs_in_a_container_and_an_engine_command_does_not(self):
-        self.configure()
+        self.configure('tree = "copy"\n')
         done, name, result = self.run_checks()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         with open(self.where) as handle:
@@ -395,17 +515,19 @@ class Engine(unittest.TestCase):
         descriptor = os.open(os.path.join(folder, 'slot-0.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         self.addCleanup(os.close, descriptor)
-        timer = threading.Timer(6.0, lambda: fcntl.flock(descriptor, fcntl.LOCK_UN))   # well above the run's own seconds on a slow runner
+        timer = threading.Timer(9.0, lambda: fcntl.flock(descriptor, fcntl.LOCK_UN))   # the engine starts 1-3 s before it waits; the lock is let go at 9 s, the wait must be 4.5 s or more
         timer.start()
         self.addCleanup(timer.cancel)
+        began = time.time()
         done, name, result = self.run_checks()
+        elapsed = time.time() - began
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         [box] = result['containers']
         self.assertGreaterEqual(box['waited_seconds'], 4.5)
         run_folder = os.path.join(self.folder, '.pangoloop', 'runs', name)
         segments = [item for item in h.read_json(os.path.join(run_folder, 'state.json'))['segments']]
         self.assertGreaterEqual(sum(item.get('added_wait_seconds', 0) for item in segments), 4.5)
-        self.assertLess(result['limits']['run_seconds_used'], box['waited_seconds'], 'the wait is not in run_seconds')
+        self.assertLessEqual(result['limits']['run_seconds_used'], elapsed - box['waited_seconds'] + 1.0, 'the wait is not in run_seconds')
         shown = json.loads(h.pangoloop('report', name, '--json', cwd=self.folder, env=self.env).stdout)
         self.assertGreaterEqual(shown['timing']['waited']['added'], 4.5)
 
@@ -428,7 +550,7 @@ class Engine(unittest.TestCase):
                                                                 [n for n in os.listdir(os.path.join(self.folder, '.pangoloop', 'runs')) if n.startswith('checks-')][0], 'result.json')))
 
     def test_measure_goes_through_the_container(self):
-        self.configure()
+        self.configure('tree = "copy"\n')
         card = test_measure.write(support.temp_dir(self), 'card.md', test_measure.card_text(command='pwd > "$WHERE_FILE"; echo VALUE 50'))
         out = os.path.join(support.temp_dir(self), 'measured.json')
         environ = dict(self.env, PANGOLOOP_PROJECT=self.folder, WHERE_FILE=self.where)

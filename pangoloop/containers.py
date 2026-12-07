@@ -11,8 +11,11 @@ One command, `run`:
      the command's time);
   2. `create`s a container with the limits, the named volumes, the working folder, the environment in an env file (never in the
      command line) and the labels `pangoloop.run` and `pangoloop.project`;
-  3. copies the tree in (`cp`, not a bind mount), `start -a`s it under the time limit, and polls its memory;
-  4. copies the `outputs` paths back to the tree;
+  3. puts the tree in: by default (`tree = "mount"`) the run's own tree is bind-mounted read-write at the working folder, so what the
+     command writes is on the host at once and nothing is copied (a linked worktree's main `.git` folder is mounted at its own path,
+     read-only, so that git works inside); with `tree = "copy"` the tree is copied in as a tar stream owned by the image's user,
+     without `.git`, the `[paths] trees_exclude` paths and what git ignores. Then `start -a`s it under the time limit, and polls its memory;
+  4. with `copy`, copies the `outputs` paths back to the tree (with a mount they are on the host already);
   5. always removes the container and gives the slot back.
 
 Only the environment the engine adds goes into the container: the names of `[env]` and those that begin with `PANGOLOOP_` or `SG_`;
@@ -26,6 +29,7 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -91,7 +95,7 @@ def maybe_run(cfg, kind: str | None, command: str, tree: str, env: dict, timeout
     settings = settings_of(cfg)
     if not settings or kind not in settings['applies'] or engine_command(command):
         return None
-    return run(settings, command, tree, container_env(cfg, env), timeout, label, give_up=give_up)
+    return run(settings, command, tree, container_env(cfg, env), timeout, label, give_up=give_up, exclude=list(getattr(cfg, 'trees_exclude', None) or []))
 
 
 # ---------------------------------------------------------------- the slots
@@ -190,7 +194,21 @@ class Peak(threading.Thread):
         return self.peak
 
 
-def create_arguments(settings: dict, label: str, project: str, env_file: str, command: str) -> list[str]:
+def git_folder_to_mount(tree: str) -> str | None:
+    """The main repository's git folder when `tree` is a linked worktree (its `.git` is a file that points into it), else None: a plain
+    checkout carries its `.git` inside the tree, which a mount already shows. Mounted at the same absolute path, so the pointer stays true."""
+    if not os.path.isfile(os.path.join(tree, '.git')):
+        return None
+    try:
+        done = subprocess.run(['git', '-C', tree, 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    folder = done.stdout.strip() if done.returncode == 0 else ''
+    return folder if folder and os.path.isabs(folder) and os.path.isdir(folder) else None
+
+
+def create_arguments(settings: dict, label: str, project: str, env_file: str, command: str, tree: str | None = None) -> list[str]:
     arguments = ['create']
     if settings.get('memory'):
         arguments += ['--memory', settings['memory'], '--memory-swap', settings['memory']]
@@ -201,6 +219,11 @@ def create_arguments(settings: dict, label: str, project: str, env_file: str, co
     arguments += ['--network', settings.get('network') or 'bridge']
     for volume in settings.get('volumes') or []:
         arguments += ['-v', volume]
+    if tree is not None:   # `tree = "mount"`
+        arguments += ['-v', f"{os.path.abspath(tree)}:{settings['workdir']}"]
+        git_folder = git_folder_to_mount(tree)
+        if git_folder:
+            arguments += ['-v', f'{git_folder}:{git_folder}:ro']
     arguments += ['-w', settings['workdir'], '--env-file', env_file,
                   '--label', f'pangoloop.run={label}', '--label', f'pangoloop.project={project}',
                   settings['image'], 'sh', '-c', command]
@@ -217,12 +240,14 @@ def write_env_file(env: dict) -> str:
     return path
 
 
-def run(settings: dict, command: str, tree: str, env: dict, timeout: float | None, label: str, give_up=None, say=print) -> tuple[int, str, int, dict]:
+def run(settings: dict, command: str, tree: str, env: dict, timeout: float | None, label: str, give_up=None, say=print,
+        exclude: list[str] | None = None) -> tuple[int, str, int, dict]:
     """(exit code, output, seconds, record). `settings` is `config.container`; `env` the variables to pass (all of them go in); `label` the
     name of the run (the container is labelled with it); `timeout` the seconds the command may run (None: no limit; on the limit the container is
-    killed and the exit is 124). `seconds` is the command's own time: the wait for a slot is not in it (`record['waited_seconds']`)."""
+    killed and the exit is 124); `exclude` the `[paths] trees_exclude` that a copy leaves out. `seconds` is the command's own time: the wait for a slot is not in it (`record['waited_seconds']`)."""
     runtime = settings['runtime']
-    record = {'runtime': runtime, 'image': settings['image'], 'memory': settings.get('memory'), 'cpus': settings.get('cpus'),
+    mount = settings.get('tree', 'mount') != 'copy'
+    record = {'runtime': runtime, 'image': settings['image'], 'tree': 'mount' if mount else 'copy', 'memory': settings.get('memory'), 'cpus': settings.get('cpus'),
               'pids': settings.get('pids'), 'network': settings.get('network') or 'bridge', 'command': command[:200],
               'wall_seconds': 0.0, 'waited_seconds': 0.0, 'peak_memory': None, 'peak_memory_bytes': None, 'exit': None}
     project = os.environ.get('PANGOLOOP_PROJECT') or os.path.abspath(tree)
@@ -240,7 +265,7 @@ def run(settings: dict, command: str, tree: str, env: dict, timeout: float | Non
     code = FAILED
     try:
         env_file = write_env_file(env)
-        made = call(runtime, *create_arguments(settings, label, project, env_file, command))
+        made = call(runtime, *create_arguments(settings, label, project, env_file, command, tree if mount else None))
         if made.returncode:
             raise ContainerError(f'`{runtime} create` failed (exit {made.returncode}): {tail(made.stderr or made.stdout)}')
         lines = made.stdout.strip().splitlines()
@@ -249,9 +274,8 @@ def run(settings: dict, command: str, tree: str, env: dict, timeout: float | Non
             raise ContainerError(f'`{runtime} create` printed no container id')
         os.unlink(env_file)   # read at create; the file is not left behind while the command runs
         env_file = None
-        copied = call(runtime, 'cp', tree.rstrip('/') + '/.', f"{container}:{settings['workdir']}")
-        if copied.returncode:
-            raise ContainerError(f'`{runtime} cp` of the tree into the container failed (exit {copied.returncode}): {tail(copied.stderr)}')
+        if not mount:
+            copy_in(runtime, settings, container, tree, exclude or [])
         watcher = None
         try:
             process = subprocess.Popen([runtime, 'start', '-a', container], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -275,7 +299,7 @@ def run(settings: dict, command: str, tree: str, env: dict, timeout: float | Non
                 output = (output or '') + f'\n(no result after {timeout:g} seconds; the command was stopped)'
         finally:
             peak = watcher.stop()
-        for path in settings.get('outputs') or []:
+        for path in [] if mount else settings.get('outputs') or []:   # with a mount they are on the host already
             copy_back(runtime, container, settings['workdir'], tree, path)
     except ContainerError as error:
         code = FAILED
@@ -296,6 +320,89 @@ def run(settings: dict, command: str, tree: str, env: dict, timeout: float | Non
     seconds = time.time() - began
     record.update(exit=code, wall_seconds=round(seconds, 1), peak_memory_bytes=peak, peak_memory=memory_text(peak))
     return code, output or '', round(seconds), record
+
+
+def user_of(runtime: str, image: str) -> tuple[int, int]:
+    """(uid, gid) of the image's user, asked of the image itself (a user named `node` has no number in the image's configuration)."""
+    done = call(runtime, 'run', '--rm', '--entrypoint', 'sh', image, '-c', 'echo "$(id -u):$(id -g)"', timeout=120)
+    lines = done.stdout.strip().splitlines() if done.returncode == 0 else []
+    found = re.fullmatch(r'(\d+):(\d+)', lines[-1].strip()) if lines else None
+    if not found:
+        raise ContainerError(f'could not read the user of the image `{image}` (`{runtime} run` exit {done.returncode}): {tail(done.stderr or done.stdout)}')
+    return int(found.group(1)), int(found.group(2))
+
+
+def files_to_copy(tree: str, exclude: list[str]) -> list[str]:
+    """Relative paths of the files and links of `tree` for `tree = "copy"`: what git tracks or does not ignore (a folder that is no git
+    checkout: everything), never `.git`, never a `[paths] trees_exclude` path."""
+    try:
+        done = subprocess.run(['git', '-C', tree, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], capture_output=True, text=True,
+                              errors='replace', stdin=subprocess.DEVNULL, timeout=120)
+        listed = [item for item in done.stdout.split('\0') if item] if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        listed = None
+    if listed is None:
+        listed = []
+        for folder, names, files in os.walk(tree):
+            names[:] = [name for name in names if name != '.git']
+            listed += [os.path.relpath(os.path.join(folder, name), tree) for name in files]
+    skipped = [item.strip('/') for item in exclude]
+    found = []
+    for path in sorted(set(listed)):
+        if path == '.git' or path.startswith('.git/') or any(path == item or path.startswith(item + '/') for item in skipped):
+            continue
+        full = os.path.join(tree, path)
+        if os.path.islink(full) or os.path.isfile(full):
+            found.append(path)
+    return found
+
+
+def tar_of(tree: str, paths: list[str], stream, uid: int, gid: int) -> None:
+    """Writes `paths` of `tree` to `stream` as a tar archive whose every entry, folders included, belongs to uid:gid."""
+    with tarfile.open(fileobj=stream, mode='w|') as archive:
+        folders = {''}
+        for path in paths:
+            folder = os.path.dirname(path)
+            while folder and folder not in folders:
+                folders.add(folder)
+                folder = os.path.dirname(folder)
+        for folder in sorted(folders):
+            info = archive.gettarinfo(os.path.join(tree, folder) if folder else tree, arcname=folder or '.')
+            info.uid, info.gid, info.uname, info.gname = uid, gid, '', ''
+            archive.addfile(info)
+        for path in paths:
+            info = archive.gettarinfo(os.path.join(tree, path), arcname=path)
+            info.uid, info.gid, info.uname, info.gname = uid, gid, '', ''
+            if info.isreg():
+                with open(os.path.join(tree, path), 'rb') as handle:
+                    archive.addfile(info, handle)
+            else:
+                archive.addfile(info)
+
+
+def copy_in(runtime: str, settings: dict, container: str, tree: str, exclude: list[str]) -> None:
+    """`tree = "copy"`: the tree goes into the container's working folder owned by the image's user (`cp -a` keeps the owner of the archive)."""
+    uid, gid = user_of(runtime, settings['image'])
+    paths = files_to_copy(tree, exclude)
+    try:
+        process = subprocess.Popen([runtime, 'cp', '-a', '-', f"{container}:{settings['workdir']}"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE)
+    except OSError as error:
+        raise ContainerError(f'the container runtime `{runtime}` could not be started: {error.strerror or error}') from None
+    try:
+        tar_of(tree, paths, process.stdin, uid, gid)
+    except (OSError, ValueError):
+        pass   # the runtime closed the pipe: its answer below says why
+    finally:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+    error = process.stderr.read()   # not `communicate()`: before Python 3.12 it flushes the stdin that was closed above and raises
+    process.stderr.close()
+    process.wait()
+    if process.returncode:
+        raise ContainerError(f'`{runtime} cp` of the tree into the container failed (exit {process.returncode}): {tail(error.decode(errors="replace"))}')
 
 
 def copy_back(runtime: str, container: str, workdir: str, tree: str, path: str) -> bool:
@@ -343,6 +450,8 @@ def doctor_rows(cfg) -> list[dict]:
     if not settings:
         return []
     runtime, image = settings['runtime'], settings['image']
+    if not settings['applies']:   # the table is kept but switched off: nothing to ask of the runtime
+        return [{'check': 'container runtime', 'state': 'ok', 'detail': '[container] applies is empty: no stage runs in a container'}]
     rows = []
     try:
         done = call(runtime, 'version', timeout=60)

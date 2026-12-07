@@ -502,6 +502,11 @@ def failure_facts(folder: str) -> tuple[str, dict]:
         text += (f'; {stopped["accepted"]} of {stopped["total"]} nodes were accepted before it stopped, and `queue rule <id> --resume` '
                  f'goes on from them ({stopped["flag"]} {stopped["raised"] if stopped["raised"] is not None else "<more>"})')
         facts['limit_stop'] = stopped
+    elif taskstages.human_stop(folder):
+        person = taskstages.human_stop(folder)
+        text += (f'; a person stopped it, {person["accepted"]} of {person["total"]} nodes were accepted before, and `queue rule <id> --resume` '
+                 'goes on from them (the stopped node runs again)')
+        facts['human_stop'] = person
     return text, facts
 
 
@@ -2492,14 +2497,19 @@ def final_plan(ctx: taskstages.Context) -> str:
 
 def rule_resume(queue: Queue, task_id: str, run_seconds: str | None, max_cost_usd: str | None, reason: str | None, by: str) -> list[str]:
     """`queue rule <id> --resume`: the run of a failed task that the engine stopped by a limit goes on (`pangoloop resume`, with the new
-    limit when one is given): the nodes it accepted are not run again. Refused for any other failure: then `--retry` starts over."""
+    limit when one is given), or the run that a person stopped (`pangoloop stop`): the nodes it accepted are not run again, the one that was
+    stopped runs again, and the engine starts anew so that the project's configuration is read as it is now. Refused for any other
+    failure: then `--retry` starts over."""
     view = need(queue, task_id)
     if view.state != 'failed':
         raise QueueError(f'the task {task_id} is {view.state}; a ruling is for a failed task')
     name = view.facts.get('failed_run') or view.facts.get('run')
     stopped = taskstages.limit_stop(os.path.join(queue.runs, name or ''))
     if not stopped:
-        raise QueueError(f'the run {name} was not stopped by a limit, so there is nothing to go on from; use `rule --retry`')
+        person = taskstages.human_stop(os.path.join(queue.runs, name or ''))
+        if not person:
+            raise QueueError(f'the run {name} was not stopped by a limit or by a person, so there is nothing to go on from; use `rule --retry`')
+        return resume_stopped_by_person(queue, view, name, person, run_seconds, max_cost_usd, reason, by)
     wanted = {'--run-seconds': run_seconds, '--max-cost-usd': max_cost_usd}
     for flag, value in wanted.items():
         if value is not None and flag != stopped['flag']:
@@ -2526,6 +2536,38 @@ def rule_resume(queue: Queue, task_id: str, run_seconds: str | None, max_cost_us
     record(queue.root, task_id)
     return [f'{task_id}: failed -> running; the run {name} goes on with {stopped["flag"]} {value}; '
             f'{stopped["accepted"]} of {stopped["total"]} nodes are accepted and do not run again']
+
+
+def resume_stopped_by_person(queue: Queue, view: View, name: str, person: dict, run_seconds: str | None, max_cost_usd: str | None,
+                             reason: str | None, by: str) -> list[str]:
+    """`queue rule <id> --resume` for a run that a person stopped: the same run goes on with the limits it had (a limit flag may raise them), its
+    accepted nodes are kept, the others run again."""
+    flags = []
+    for flag, value in (('--run-seconds', run_seconds), ('--max-cost-usd', max_cost_usd)):
+        if value is None:
+            continue
+        try:
+            float(value)
+        except ValueError:
+            raise QueueError(f'{flag} takes a number, not {value!r}') from None
+        flags.append(f'{flag}={value}')
+    refusal = taskstages.limit_refusal(os.path.join(queue.runs, name), name, run_seconds, max_cost_usd, run_cost(queue.root, queue.runs, name))
+    if refusal:
+        raise QueueError(refusal)
+    ok, text = queue.resume_detached(name, flags, task_type=view.facts.get('type'))
+    if not ok:
+        raise QueueError(f'the run {name} could not be resumed: {text}')
+    kept = f'{person["accepted"]} of {person["total"]} nodes are kept' + (f' ({", ".join(person["kept"])})' if person['kept'] else '')
+    again = ', '.join(person['again']) or 'none'
+    if append_event(view.id, view.revision, 'running', by, f'rule --resume: the run {name}, stopped by a person, goes on; {kept}; runs again: {again}'
+                    + (f' ({reason.strip()})' if reason else ''), {'run': name, 'resumes': view.facts.get('resumes', 0), 'recheck': None},
+                    expect=['failed']) is None:
+        raise QueueError(f'the task {view.id} changed state meanwhile; the run {name} was resumed and is not watched')
+    record(queue.root, view.id)
+    return [f'{view.id}: failed -> running; the run {name}, which a person stopped, goes on',
+            f'  kept (accepted, not run again): {", ".join(person["kept"]) or "nothing"} ({person["accepted"]} of {person["total"]} nodes)',
+            f'  runs again: {again}',
+            "  the project's configuration (pangoloop.toml) was read again for this run"]
 
 
 def rule_accept(queue: Queue, view: View, reason: str | None, by: str) -> list[str]:
@@ -3060,7 +3102,9 @@ def judge_advice(view: View) -> str:
             + (f', `queue rule {view.id} --recheck --reason ...` (the failed final checks again on the same result, no worker; at most {RECHECK_LIMIT} times)'
                if facts.get('recheckable') else '')
             + (f', `queue rule {view.id} --resume {facts["limit_stop"]["flag"]} N` (the same run goes on; its accepted nodes are kept)'
-               if facts.get('limit_stop') else '') + f', or `queue return {view.id} --reason ...`')
+               if facts.get('limit_stop') else '')
+            + (f', `queue rule {view.id} --resume` (the run a person stopped goes on; its accepted nodes are kept, the stopped node runs again)'
+               if facts.get('human_stop') else '') + f', or `queue return {view.id} --reason ...`')
 
 
 def asks_data(queue: Queue) -> list[dict]:
@@ -3848,7 +3892,9 @@ Every command that changes something takes --by <name> (default main-agent), whi
                                 a task returned by hand is refused (submit a higher revision)
   rule <id> --retry [--reason TEXT]
   rule <id> --resume [--run-seconds N | --max-cost-usd N]   a task whose run was stopped by a limit: the same run goes on, its accepted nodes are kept;
-                                                            N is the whole new limit, not an addition, and must be above what the run has used
+                                                            N is the whole new limit, not an addition, and must be above what the run has used.
+                                                            Also a run a person stopped (`pangoloop stop`): no flag is needed; its accepted nodes
+                                                            are kept, the node that was stopped runs again, and pangoloop.toml is read again
                                 a failed task runs again as the next attempt of the same revision
   cancel <id>                   stop its run; state cancelled
   done <id>                     record that a verified task was merged by hand

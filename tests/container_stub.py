@@ -2,7 +2,7 @@
 temporary folder, makes it executable and names it in `[container] runtime`; the state (containers, the log of every call) is kept in the
 folder `state` beside the copy. No real runtime is ever called.
 
-It understands `version`, `image inspect`, `inspect` (the task id label and the mounts), `create`, `cp`, `start -a`, `stats`, `kill`, `rm -f` and `ps -aq --filter label=...`. A container is a
+It understands `run` (only the question for the image's user), `cp -a -` (a tar stream, with the owners kept in `owners.json`), a bind mount `-v /host:/dest[:ro]` of `create` (a link to the host folder), `version`, `image inspect`, `inspect` (the task id label and the mounts), `create`, `cp`, `start -a`, `stats`, `kill`, `rm -f` and `ps -aq --filter label=...`. A container is a
 folder `state/<id>/fs`; `start` runs the command (`sh -c`) on the host with that folder's copy of the working folder as its current directory,
 so a test can look at what the command saw and made. Switches: a file `state/<name>` makes `version` (`no_daemon`), `image inspect` (`no_image`) or
 `create` (`no_create`) fail; `state/memory` holds the text `stats` prints (default `12.5MiB / 6GiB`)."""
@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,13 +78,36 @@ def create(args: list[str]) -> int:
         with open(env_file) as handle:
             info['env'] = handle.read()
         info['env_file_mode'] = oct(os.stat(env_file).st_mode & 0o777)
+    for volume in info['volumes']:   # a bind mount (an absolute host path): the folder inside the container is the host folder itself
+        source, _, rest = volume.partition(':')
+        if source.startswith('/'):
+            target = fs_path(container, rest.split(':')[0])
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.symlink(source, target)
     with open(info_path(container), 'w') as handle:
         json.dump(info, handle)
     print(container)
     return 0
 
 
+def copy_archive(target: str) -> int:
+    """`cp -a - container:path`: a tar stream on stdin is unpacked; the owner (uid:gid) of every entry is kept in `owners.json`."""
+    container, path = split_container(target)
+    folder = fs_path(container, path)
+    os.makedirs(folder, exist_ok=True)
+    owners = {}
+    with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as archive:
+        for member in archive:
+            owners[member.name] = [member.uid, member.gid]
+            archive.extract(member, folder)
+    with open(os.path.join(STATE, container, 'owners.json'), 'w') as handle:
+        json.dump(owners, handle)
+    return 0
+
+
 def copy(args: list[str]) -> int:
+    if args[:2] == ['-a', '-']:
+        return copy_archive(args[2])
     source, target = args
     source_container, source_path = split_container(source)
     target_container, target_path = split_container(target)
@@ -145,6 +169,10 @@ def main(argv: list[str]) -> int:
         return 1 if switch('no_image') else 0
     if command == 'create':
         return create(args)
+    if command == 'run':   # `run --rm --entrypoint sh <image> -c 'echo "$(id -u):$(id -g)"'`: the image's user (state/user, default 1000:1000)
+        path = os.path.join(STATE, 'user')
+        print(open(path).read().strip() if os.path.exists(path) else '1000:1000')
+        return 0
     if command == 'cp':
         return copy(args)
     if command == 'start':

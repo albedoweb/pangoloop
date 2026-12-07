@@ -378,6 +378,55 @@ class Engine(unittest.TestCase):
     def of(self, role):
         return [prompt for node, category, prompt in self.prompts if category == role]
 
+    def terminal_env(self, run, environ, path_first=''):
+        """What the terminal of a Hermes session has: the PATH of the session and little else (the runner drops every other variable)."""
+        return {'PATH': (path_first + os.pathsep if path_first else '') + environ['PATH'], 'HOME': self.home}
+
+    def run_in_terminal(self, run, line, path_first=''):
+        log = os.path.join(run.out, 'acceptance', 'observations.jsonl')
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        run.holder.worker_env = {'PANGOLOOP_OBSERVATIONS': log}
+        session = run.child_env(added={'PANGOLOOP_WORKER': '03-acceptance', **run.holder.worker_env})
+        done = subprocess.run(['sh', '-c', line], cwd=self.repo, env=self.terminal_env(run, session, path_first), capture_output=True, text=True)
+        return done, log
+
+    def test_the_acceptors_observe_works_from_a_terminal_that_dropped_the_environment(self):
+        run = self.make()
+        done, log = self.run_in_terminal(run, 'pangoloop task observe t1 -- echo seen')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([(item['id'], item['exit']) for item in acceptor.read_log(log)], [('t1', 0)])
+        self.assertIn('seen', acceptor.read_log(log)[0]['output'])
+
+    def test_the_acceptors_launcher_carries_the_runs_variables_and_the_projects_env_not_a_stale_log(self):
+        run = self.make()
+        run.extra_env = {'TOY_PROBE': 'value one'}
+        done, log = self.run_in_terminal(run, 'pangoloop task observe t1 -- echo seen')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        with open(os.path.join(run.out, 'bin-worker-acceptor', 'pangoloop')) as handle:
+            text = handle.read()
+        for part in ('PANGOLOOP_OBSERVATIONS=', 'PANGOLOOP_RUN=', 'PANGOLOOP_RUN_DIR=', "TOY_PROBE='value one'", 'PANGOLOOP_WORKER=acceptor'):
+            self.assertIn(part, text)
+        other = os.path.join(self.home, 'other.jsonl')   # a later start of the same session names another log: the launcher is made again
+        run.ensure_launcher('acceptor', {'PANGOLOOP_OBSERVATIONS': other})
+        with open(os.path.join(run.out, 'bin-worker-acceptor', 'pangoloop')) as handle:
+            self.assertIn(other, handle.read())
+
+    def test_the_prompts_name_the_launcher_and_it_works_when_another_pangoloop_comes_first_on_the_path(self):
+        run = self.make()
+        self.assertEqual(run.execute(), 'verified')
+        launcher = os.path.join(run.out, 'bin-worker-acceptor', 'pangoloop')
+        for prompt in self.of('acceptor')[:2]:   # the scenario step and the run step
+            self.assertIn(f'`{launcher} task observe <id> -- <command...>`', prompt)
+        decoy = os.path.join(self.home, 'decoy')   # a `~/.local/bin/pangoloop` that the terminal's shell put in front of the launcher's folder
+        os.makedirs(decoy)
+        write(decoy, 'pangoloop', '#!/bin/sh\necho "pangoloop task observe: PANGOLOOP_OBSERVATIONS is not set" >&2\nexit 2\n')
+        os.chmod(os.path.join(decoy, 'pangoloop'), 0o755)
+        bare, log = self.run_in_terminal(run, 'pangoloop task observe t2 -- echo seen', path_first=decoy)
+        self.assertEqual(bare.returncode, 2, 'the decoy was not first on the PATH')
+        named, _ = self.run_in_terminal(run, f'{launcher} task observe t2 -- echo seen', path_first=decoy)
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertIn('t2', [item['id'] for item in acceptor.read_log(log)])
+
     def test_everything_met_is_accepted_and_the_scenario_prompt_is_clean(self):
         run = self.make()
         self.assertEqual(run.execute(), 'verified')

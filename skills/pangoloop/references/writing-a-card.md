@@ -38,7 +38,7 @@ The header is a small subset of YAML (`task check` names the line of every fault
 - `write_scope`: every file or folder the coder may change. Never the whole repository, never the hidden tests folder.
 - `depends_on`: ids of cards that must be merged before this one is sealed. Never name a cancelled or returned card.
 - `new_tests`: where the new visible test files go, with `{id}` for the id; replaces the project's `[tasks] new_tests`. The test writers write new files only, and the files they write are frozen for the coder.
-- `tests_may_change`, `measure_paths`, `measure_minutes`: for a card with measured requirements. `measure_paths` are paths the result's diff may not touch (the measuring script and what it measures with); `tests_may_change` names existing tests the card may change or delete; `measure_minutes` limits one measured command (1 to 600, default 30). See `## Requirements` below and docs/REFERENCE.md.
+- `tests_may_change`, `measure_paths`, `measure_minutes`: for a card with measured requirements. `measure_paths` are paths the result's diff may not touch (the measuring script and what it measures with); `tests_may_change` names existing tests the card may change or delete; `measure_minutes` limits one measured command (1 to 600, default 30). See `## Requirements` below and docs/SETUP.md.
 - `keep_scenarios`: `true` keeps the acceptor's passing scenarios of the `[interface]` items as new test files (default `false`); needs `new_tests` places and `[tasks] checks`.
 - `read_also`, `budget_usd`, `limit_minutes`, `ui`, `exclusive`, `tests_compile`: as in SETUP.md.
 

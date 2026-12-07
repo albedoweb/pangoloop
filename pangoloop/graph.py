@@ -929,29 +929,44 @@ class Run:
         env = projectenv.environment(dict(os.environ), expanded, run=self.name, run_dir=os.path.abspath(self.out),
                                      base=self.base, project=self.project, slot=self.slot, workspace=self.workspace, keep_task=True)
         worker = (added or {}).get('PANGOLOOP_WORKER') or ''   # a model session: its `pangoloop` is the worker launcher, which marks the call
-        bin_dir = self.ensure_launcher(worker)
+        extra = {k: v for k, v in (added or {}).items() if k.startswith('PANGOLOOP_') and k != 'PANGOLOOP_WORKER'}
+        if 'PANGOLOOP_OBSERVATIONS' in extra:   # the acceptor's commands run from its terminal: they need the run's own variables and `[env]` too
+            kept = {k: v for k, v in env.items() if k.startswith('PANGOLOOP_') and k not in ('PANGOLOOP_WORKER', 'PANGOLOOP_WORKER_VIA')}
+            kept.update({k: v for k, v in self.extra_env.items() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', str(k)) and k != 'PATH'})
+            extra = dict(kept, **extra)
+        bin_dir = self.ensure_launcher(worker, extra)
         if bin_dir:
             env['PATH'] = bin_dir + os.pathsep + env.get('PATH', '')
         env.update(added or {})
         return env
 
-    def ensure_launcher(self, worker: str = '') -> str | None:
+    def ensure_launcher(self, worker: str = '', extra: dict | None = None) -> str | None:
         """Makes `<run folder>/bin/pangoloop` if it is missing (so at the first child of a run, and again after a resume that
         finds it gone): a small `sh` script that runs THIS Python interpreter with `-m pangoloop`, the folder that holds the
         running package first in PYTHONPATH. A plan's command can then say `pangoloop sealed run ...` on a machine where the
         package is only run as `python3 -m pangoloop` (December 3, 2026). Returns the folder `bin`, or None if it cannot be made."""
+        if worker and extra and 'PANGOLOOP_OBSERVATIONS' in extra:
+            worker = 'acceptor'   # one launcher for every session of the acceptor: its path is the same in every prompt (`acceptor_launcher`)
         bin_dir = os.path.join(os.path.abspath(self.out), f'bin-worker-{worker}' if worker else 'bin')
         path = os.path.join(bin_dir, 'pangoloop')
-        if os.access(path, os.X_OK):
-            return bin_dir
         package_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         mark = ''
         if worker:   # the launcher of a model session: the call is marked as a worker's even where the runner dropped the variable
             mark = (f'PANGOLOOP_WORKER={shlex.quote(worker)}; PANGOLOOP_WORKER_VIA=launcher; '
                     'export PANGOLOOP_WORKER PANGOLOOP_WORKER_VIA\n')
+            # what the node added for this worker (the acceptor's PANGOLOOP_OBSERVATIONS): a runner that drops the variable from the
+            # session's terminal (Hermes does) made `pangoloop task observe` refuse every observation (December 6, 2026)
+            for key in sorted(extra or {}):
+                mark += f'{key}={shlex.quote(str(extra[key]))}; export {key}\n'
         text = ('#!/bin/sh\n' + mark +
                 f'PYTHONPATH={shlex.quote(package_parent)}"${{PYTHONPATH:+:$PYTHONPATH}}" '
                 f'exec {shlex.quote(sys.executable)} -m pangoloop "$@"\n')
+        try:
+            with open(path) as handle:
+                if os.access(path, os.X_OK) and handle.read() == text:   # made already, and what it says is still true (a resume may change it)
+                    return bin_dir
+        except OSError:
+            pass
         try:
             os.makedirs(bin_dir, exist_ok=True)
             temporary = f'{path}.{os.getpid()}.tmp'
@@ -963,6 +978,13 @@ class Run:
             print(f'the launcher {path} could not be made: {error}', flush=True)
             return None
         return bin_dir
+
+    def acceptor_launcher(self, log: str) -> str | None:
+        """The full path of the launcher that the acceptor's sessions use for `pangoloop` (made now, with the observations log in it), or None.
+        The prompt names it: a runner that starts the terminal through a shell whose start-up files put another `pangoloop` first on the PATH
+        (a `~/.local/bin` in front) would not find the launcher by the bare name, and the observation could not be recorded."""
+        folder = self.ensure_launcher('acceptor', {'PANGOLOOP_OBSERVATIONS': log})
+        return os.path.join(folder, 'pangoloop') if folder else None
 
     # ---- the state file and the checkpoints (pangoloop/resume.py)
 
@@ -2772,6 +2794,7 @@ class Run:
         folder = f'{self.out}/acceptance'
         os.makedirs(folder, exist_ok=True)
         log = f'{folder}/observations.jsonl'
+        state['launcher'] = self.acceptor_launcher(log)
         scratch = self.scratch_folder('acceptance')
         for number, item in kinds.items():
             state['items'][number] = {'item': number, 'kind': item, 'verdict': None, 'sentence': '', 'observation_ids': [], 'observations': [],
@@ -2796,7 +2819,7 @@ class Run:
 
         refusal = ''
         for _ in range(2):
-            record = self.acceptor_ask(node, 'acceptor', acceptor.scenario_prompt(items, tools, minutes, scratch, refusal), 'acceptor', state, log)
+            record = self.acceptor_ask(node, 'acceptor', acceptor.scenario_prompt(items, tools, minutes, scratch, refusal, launcher=state.get('launcher')), 'acceptor', state, log)
             faults = ['the session ended with no answer'] if not record['ok'] else acceptor.scenario_faults(read_scenario(), interface)
             if not faults:
                 break
@@ -2920,7 +2943,7 @@ class Run:
         """Step 2 for `items` (the whole card's, or those a repair touched): {number: verdict} or None (the node has failed)."""
         results, faults, first = self.acceptor_answer(
             node, state, log,
-            lambda refusal: acceptor.run_prompt(items, scenario, tools, minutes, scratch, diff, refusal),
+            lambda refusal: acceptor.run_prompt(items, scenario, tools, minutes, scratch, diff, refusal, launcher=state.get('launcher')),
             lambda answer, entries: acceptor.check_verdicts(answer, kinds, entries))
         if results is None:
             self.fail_acceptor(node, state, 'acceptor answer', 'the verdicts are not usable: ' + '; '.join(faults[:3]))

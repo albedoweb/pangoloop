@@ -1867,6 +1867,23 @@ def limit_stop(folder: str) -> dict | None:
             'accepted': sum(1 for word in nodes.values() if word == 'accepted'), 'total': len(nodes)}
 
 
+HUMAN_STOPS = ('stopped', 'stopped_by_human')   # the verdicts of a run that a person ended (`pangoloop stop`, Ctrl-C, SIGTERM; a stop at a request)
+
+
+def human_stop(folder: str) -> dict | None:
+    """What a run that a person stopped tells about how to go on: {accepted, total, kept (the accepted nodes), again (the others: they run
+    again)}; None for any other end. The run's own words are the verdict `stopped` (`pangoloop stop`, a signal) or `stopped_by_human`; its nodes
+    that were accepted are kept by `pangoloop resume`, the one that was working starts again."""
+    state = resume.read_state(folder) or {}
+    result = resume.read_json(os.path.join(folder, 'result.json')) or {}
+    if not {result.get('verdict'), result.get('reason') or state.get('stop_reason')} & set(HUMAN_STOPS):
+        return None
+    nodes = result.get('nodes') or {}
+    kept = [node for node, word in nodes.items() if word == 'accepted']
+    return {'reason': 'stopped by a person', 'accepted': len(kept), 'total': len(nodes), 'kept': kept,
+            'again': [node for node in nodes if node not in kept]}
+
+
 def used_seconds(folder: str) -> float | None:
     """The working seconds a run has used over all its segments, as the engine counts them against `--run-seconds` (the segments'
     seconds less the seconds spent waiting for answers); None when the run's state does not say."""

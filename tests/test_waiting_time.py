@@ -96,11 +96,12 @@ class Waiting(unittest.TestCase):
 
     def test_a_resume_keeps_the_waited_seconds_of_its_earlier_segments(self):
         plan = (helpers.node_text('a'), helpers.node_text('c', deps='a'))
-        s, code, output = answered_run(self, 'w3', plan, {'a': ['ask-coordinator', 'delay:3']})
+        # a wait twice the usual one: the check below keeps half of it as room for a loaded machine and still tells a counted wait
+        s, code, output = answered_run(self, 'w3', plan, {'a': ['ask-coordinator', 'delay:3']}, wait=2 * WAIT)
         self.assertEqual(code, 1, output)   # a worked 3 s after the wait: the limit stops c, which has not started
         first = s.report('w3')
         self.assertEqual(first['stop_reason'], 'time limit')
-        self.assertGreaterEqual(first['waited_seconds'], WAIT - 1.0)
+        self.assertGreaterEqual(first['waited_seconds'], 2 * WAIT - 1.0)
         segments = json.load(open(os.path.join(s.folder('w3'), 'state.json')))['segments']
         self.assertEqual(len(segments), 1)
         waited_before = segments[0]['waited_seconds']
@@ -119,7 +120,7 @@ class Waiting(unittest.TestCase):
         self.assertGreaterEqual(data['waited_seconds'], waited_before)
         state = json.load(open(os.path.join(s.folder('w3'), 'state.json')))
         # the working seconds the resume counts against its limit leave the earlier segment's wait out
-        self.assertLess(state['limits']['run_seconds_used'], data['wall_seconds'] - waited_before + 1.5)
+        self.assertLess(state['limits']['run_seconds_used'], data['wall_seconds'] - waited_before / 2)
         self.assertLess(state['limits']['run_seconds_used'], data['wall_seconds'], 'not the wall time, which holds the wait')
 
     def test_an_engine_that_did_not_measure_it_leaves_the_field_null_and_named(self):
